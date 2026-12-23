@@ -1,0 +1,30 @@
+{
+  "name": "spine-particle-runtime",
+  "version": "0.1.0",
+  "description": "Standalone Unity ParticleSystem runtime (2D/2.5D WebGL) extracted from spine-particle-wallpaper-engine, with a Python Unity prefab particle decoder.",
+  "license": "GPL-3.0-only",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "files": [
+    "src",
+    "spine_particle_decoder",
+    "tests",
+    "LICENSE",
+    "NOTICE.md",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test:ts": "ts-node --transpile-only tests/run.ts",
+    "test:py": "python -m unittest discover -s tests/python -t .",
+    "test": "npm run typecheck && npm run test:ts && npm run test:py"
+  },
+  "peerDependencies": {
+    "three": "^0.149.0"
+  },
+  "devDependencies": {
+    "ts-node": "^10.9.1",
+    "typescript": "^4.9.5"
+  }
+}

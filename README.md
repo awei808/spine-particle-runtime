@@ -1,0 +1,88 @@
+# spine-particle-runtime
+
+A standalone, framework-light **Unity `ParticleSystem` runtime for WebGL / three.js** (2D/2.5D projection)
+plus a **Python decoder** for Unity prefab particle typetrees. Extracted from
+[`awei808/spine-particle-wallpaper-engine`](https://github.com/awei808/spine-particle-wallpaper)
+on 2026-12-23 so the particle replication work can evolve and be tested independently.
+
+## Status / provenance
+
+- License: **GNU GPL-3.0** (see `LICENSE`, `NOTICE.md`).
+- Derived from `spicy-wolf/spine-wallpaper-engine` (GPL-3.0) and game prefab research.
+- **No game assets are included** (no textures, audio, skeleton data, or game text).
+- Runtime behaviour is aligned against Unity **2022.3.62f2** probes:
+  - `trail.lifetime` is a multiplier of particle `startLifetime`;
+  - trail points are recorded whenever per-step displacement ≥ `minVertexDistance`;
+  - Stretch UV and `colorOverTrail` use normalized arc length;
+  - `colorOverLifetime` samples the particle normalized lifetime uniformly;
+  - `widthOverTrail` curves evaluate along trail arc length;
+  - curves support PingPong/Loop/Clamp wrap modes and per-key Hermite tangents.
+
+## Layout
+
+```
+src/
+  ParticleAnimator.ts   # Unity ParticleSystem runtime (geometry + ShaderMaterial)
+  subEmitterConfig.ts   # sub-emitter validation / binding DAG resolution
+  particleTypes.ts      # ParticleMeshConfig / ParticleMinMax / SubEmitter* types
+  sceneBridge.ts        # host hooks: camera, scene, design/visible frame rects
+  index.ts
+spine_particle_decoder/ # Python Unity typetree -> ParticleMeshConfig decoder
+  particle.py           # build_particle_model / trail / material / renderer
+  material.py           # material/shader/texture parameter extraction
+  prefab_walk.py        # Unity prefab walker + transform helpers
+  bundle_store.py       # bounded UnityPy bundle store
+  asset_refs.py         # PPtr resolution helpers
+  ab_reader.py          # UnityFS / iqigam prefix helpers
+  errors.py
+tests/
+  run.ts                # standalone runtime regression (three.js in Node)
+  python/               # decoder unit tests
+  fixtures/unity_particle_reference_2022_3.json
+```
+
+## Using the TypeScript runtime
+
+The host owns `three` and renders the returned `THREE.Mesh`; configure the host scene hooks once:
+
+```ts
+import * as THREE from 'three';
+import { ParticleAnimator, bindParticleScene } from 'spine-particle-runtime';
+
+bindParticleScene({
+  getScene: () => scene,
+  getCamera: () => camera,
+  designFrameRectAtZ: (z) => /* design frame world rect at z */ null,
+  visibleRectAtZ: (z) => /* current visible rect at z */ null,
+});
+
+const animator = new ParticleAnimator(meshConfig, texture, maskTexture /* optional */, ...);
+scene.add(animator.getMesh());
+animator.update(deltaSeconds);
+```
+
+Call `setSubEmitterBindings(resolveSubEmitterBindings(configs), factory)` (or
+`configureSubEmitters(configs, factory)`) for systems with `subEmitters`.
+
+## Using the Python decoder
+
+Add this repository root to `PYTHONPATH` (or install it), then:
+
+```python
+from spine_particle_decoder.particle import build_particle_model
+```
+
+The decoder expects a `BundleStore` (UnityPy) and raw prefab node data; see `spine_particle_decoder/particle.py`.
+
+## Development
+
+Requires Node.js + `three` (>=0.149) and Python 3.10+ (UnityPy only for real bundle decoding).
+
+```bash
+npm run typecheck
+npm run test:ts
+npm run test:py
+npm test
+```
+
+In the host monorepo this repository lives at `packages/spine-particle-runtime` as a git submodule.
