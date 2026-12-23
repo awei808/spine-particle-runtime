@@ -73,6 +73,44 @@ def z_deg_of(q: tuple[float, float, float, float]) -> float:
     return deg
 
 
+def _num_or_none(value: Any, kind: type = float) -> float | int | None:
+    try:
+        if isinstance(value, bool):
+            return None
+        out = kind(value)
+        if isinstance(out, float) and not math.isfinite(out):
+            return None
+        return out
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_canvas_scaler(ctt: dict[str, Any]) -> dict[str, Any]:
+    """Normalise a Unity ``CanvasScaler`` typetree into plain framing metadata."""
+    ref = ctt.get("m_ReferenceResolution") or {}
+    return {
+        "ui_scale_mode": _num_or_none(ctt.get("m_UiScaleMode"), int),
+        "reference_resolution": {
+            "x": _num_or_none(ref.get("x") if isinstance(ref, dict) else None),
+            "y": _num_or_none(ref.get("y") if isinstance(ref, dict) else None),
+        },
+        "screen_match_mode": _num_or_none(ctt.get("m_ScreenMatchMode"), int),
+        "match_width_or_height": _num_or_none(ctt.get("m_MatchWidthOrHeight")),
+        "reference_pixels_per_unit": _num_or_none(ctt.get("m_ReferencePixelsPerUnit")),
+    }
+
+
+def _is_canvas_scaler_component(
+    ctn: str, sn: str, ctt: dict[str, Any]
+) -> bool:
+    """Detect CanvasScaler even when its script lives in an external bundle."""
+    if ctn == "CanvasScaler" or sn == "CanvasScaler":
+        return True
+    return ctn == "MonoBehaviour" and (
+        "m_UiScaleMode" in ctt and "m_MatchWidthOrHeight" in ctt
+    )
+
+
 def _rect_transform_fields(rt: dict[str, Any]) -> dict[str, Any]:
     lp = rt.get("m_LocalPosition") or {}
     sc = rt.get("m_LocalScale") or {}
@@ -136,6 +174,8 @@ class _WalkContext:
         self.spine_scale_local: tuple[float, float, float] | None = None
         self.entity_point_root: dict[str, Any] | None = None
         self.cv_point: dict[str, Any] | None = None
+        self.canvas_scaler: dict[str, Any] | None = None
+        self.canvas_scaler_depth: int | None = None
         self.hit_areas: list[dict[str, Any]] = []
         self.warnings: list[str] = []
         self._node_seq = 0
@@ -192,6 +232,7 @@ class _WalkContext:
                 ctt = read_typetree(co)
             except Exception:
                 ctt = {}
+            sn = ""
             if ctn == "MonoBehaviour":
                 sn = script_name(
                     self.store, self.bundle_rel, self.bundle_env, ctt.get("m_Script"), self.candidates
@@ -199,6 +240,8 @@ class _WalkContext:
                 comps.append((ctn, co, ctt, sn))
             else:
                 comps.append((ctn, co, ctt, ""))
+            if effective_active and _is_canvas_scaler_component(ctn, sn, ctt):
+                self._record_canvas_scaler(ctt, cur_path, name, depth)
 
         is_rect = rt_kind == "RectTransform"
         rect_w = rect_h = 0.0
@@ -496,6 +539,25 @@ class _WalkContext:
                     node_order,
                     effective_active,
                 )
+
+    def _record_canvas_scaler(
+        self, ctt: dict[str, Any], cur_path: str, name: str, depth: int
+    ) -> None:
+        """Keep the shallowest CanvasScaler (root canvas wins over nested ones)."""
+        if self.canvas_scaler is not None and self.canvas_scaler_depth is not None:
+            if self.canvas_scaler_depth <= depth:
+                return
+        parsed = parse_canvas_scaler(ctt)
+        parsed.update(
+            {
+                "node_path": cur_path,
+                "node_name": name,
+                "depth": depth,
+                "from_entity": self.from_entity,
+            }
+        )
+        self.canvas_scaler = parsed
+        self.canvas_scaler_depth = depth
 
     # ------------------------------------------------------------------
     def _resolve_sprite(self, co: Any, ctt: dict[str, Any]) -> dict[str, Any] | None:
@@ -892,6 +954,8 @@ def walk_prefab_scene(
                     break
             ctx.animations.extend(ent_ctx.animations)
             ctx.warnings.extend(ent_ctx.warnings)
+            if ctx.canvas_scaler is None and ent_ctx.canvas_scaler is not None:
+                ctx.canvas_scaler = ent_ctx.canvas_scaler
         except Exception as exc:
             ctx.warnings.append(f"entity prefab walk failed: {type(exc).__name__}: {exc}")
 
@@ -907,6 +971,7 @@ def walk_prefab_scene(
         "point_root": point_root,
         "entity_point_root": ctx.entity_point_root,
         "cv_point": ctx.cv_point,
+        "canvas_scaler": ctx.canvas_scaler,
         "hit_areas": ctx.hit_areas,
         "spine_scale_local": list(spine_scale),
         "warnings": ctx.warnings,
