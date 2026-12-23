@@ -955,6 +955,15 @@ export type ParticleMeshConfig = ParticleMeshBase & {
   maskUvScale?: [number, number];
   maskUvOffset?: [number, number];
   /**
+   * 主贴图/遮罩贴图各自的采样器 wrap（来自材质 `Texture2D.m_TextureSettings`
+   * `m_WrapU/V`：0=Repeat、1=Clamp；工程侧只区分 repeat/clamp）。
+   * 缺省 ⇒ 回退旧字段 `uv.wrap`（单一 wrap 同时控制主贴图/遮罩/噪声，旧 config 逐位不变）。
+   * 2026-12-23：Freesia_S5 `shui_ring`（主贴图 repeat、ST 负缩放）与 `guang`（ST 负缩放）
+   * 曾因单一 `uv.wrap='clamp'` 把 UV 采样钳到透明边缘而整层不可见。
+   */
+  textureWrap?: 'clamp' | 'repeat';
+  maskWrap?: 'clamp' | 'repeat';
+  /**
    * `FX_qqc/raodong_add` / `Sprites/raodong_add` 的噪声扰动层（2026-12-20，Akaset_S4 `glow03`）。
    *
    * shader 用第二张噪声贴图 `_Raodong_tex` 的 `.xy` 扰动主贴图采样 UV，并独立旋转/漂移

@@ -33,7 +33,11 @@ def _curve(
         return out
     mode = int(c.get("minMaxState", 0) or 0)
     a = float(c.get("scalar", default_a))
-    b = float(c.get("minScalar", default_b))
+    # Unity MinMaxCurve: `scalar` is the shared curve multiplier for BOTH
+    # curves in TwoCurves mode; `minScalar` is a constant-mode serialization
+    # field (a stale residue in mode 2).  Decode `b` with the same shared
+    # multiplier so mode-2 evaluation matches Unity (a*keysA vs a*keysB).
+    b = a if mode == 2 else float(c.get("minScalar", default_b))
     max_curve = c.get("maxCurve") or {}
     min_curve = c.get("minCurve") or {}
     raw_a = max_curve.get("m_Curve") or []
@@ -224,8 +228,9 @@ def _scalar_curve_value(c: Any, default: float = 0.0) -> float:
     """Constant fallback approximation for a MinMaxCurve (legacy compressors).
 
     Mirrors ``lifeMul`` / ``spawnValue`` at t=0 as closely as a scalar can:
-    mode 1 = scalar * first max key; mode 2 = average of both sides at t=0;
-    mode 3 = midpoint of min/max scalars; mode 0 = scalar.
+    mode 1 = scalar * first max key; mode 2 = average of both curve sides at
+    t=0 (both multiplied by the shared ``scalar``); mode 3 = midpoint of
+    min/max scalars; mode 0 = scalar.
     """
     if not isinstance(c, dict):
         return float(default)
@@ -241,7 +246,7 @@ def _scalar_curve_value(c: Any, default: float = 0.0) -> float:
         keys_a = (c.get("maxCurve") or {}).get("m_Curve") or []
         keys_b = (c.get("minCurve") or {}).get("m_Curve") or []
         hi = a * float(keys_a[0].get("value", 1.0)) if keys_a else a
-        lo = b * float(keys_b[0].get("value", 1.0)) if keys_b else b
+        lo = a * float(keys_b[0].get("value", 1.0)) if keys_b else a
         return (hi + lo) / 2.0
     return a
 
@@ -346,7 +351,7 @@ def _curve_max_estimate(mm: Any) -> float:
     if mode == 1:
         return scaled_max(mm.get("keysA"), a)
     if mode == 2:
-        return max(scaled_max(mm.get("keysA"), a), scaled_max(mm.get("keysB"), b))
+        return max(scaled_max(mm.get("keysA"), a), scaled_max(mm.get("keysB"), a))
     return max(abs(a), abs(b))
 
 
@@ -1197,8 +1202,9 @@ def _curve_is_zero(cfg: dict[str, Any]) -> bool:
     Mode-aware (matches Unity / ParticleAnimator.lifeMul semantics):
       * mode 0 Constant: only `a` is evaluated (`b` is a serialization residue);
       * mode 1 Curve: `a * keysA(t)` (empty keys fall back to `a`);
-      * mode 2 TwoCurves: A side `a * keysA(t)` (or `a`) AND B side `b * keysB(t)`
-        (or `b`) — return zero only when both sides are zero;
+      * mode 2 TwoCurves: both sides share the `a` multiplier — A side
+        `a * keysA(t)` (or `a`) AND B side `a * keysB(t)` (or `a`) — return
+        zero only when both sides are zero;
       * mode 3 TwoConstants: only `a` / `b` are evaluated (residual keys ignored).
     """
     a = float(cfg.get("a", 0.0) or 0.0)
@@ -1221,10 +1227,12 @@ def _curve_is_zero(cfg: dict[str, Any]) -> bool:
             a, keys_a, pre, post, head, tail, cfg.get("tangentsA")
         )
     if mode == 2:
+        # Both curves use the shared `scalar` (= a); `b` is a constant-mode
+        # residue and must not drive the min curve.
         return not _curve_side_nonzero(
             a, keys_a, pre, post, head, tail, cfg.get("tangentsA")
         ) and not _curve_side_nonzero(
-            b, keys_b, pre_b, post_b, head_b, tail_b, cfg.get("tangentsB")
+            a, keys_b, pre_b, post_b, head_b, tail_b, cfg.get("tangentsB")
         )
     if mode == 3:
         return abs(a) < 1e-9 and abs(b) < 1e-9
@@ -1521,6 +1529,25 @@ def build_particle_model(
         "magnitude": _curve(clamp_m.get("magnitude") or {}, 1.0, 1.0, extended=extended),
         "multiplyDragByParticleSize": bool(clamp_m.get("multiplyDragByParticleSize", True)),
     }
+    main_wrap = (
+        str(main_tex.get("wrap"))
+        if isinstance(main_tex, dict) and main_tex.get("wrap") in ("repeat", "clamp")
+        else None
+    )
+    # Unity samples particle textures with the Texture2D's own wrap mode
+    # (m_TextureSettings.m_WrapU/V), not an ad-hoc default.  Old decoding
+    # forced `clamp` unless `_UV_t` drifted; that hid e.g. Freesia_S5
+    # `shui_ring` (texture repeat + `_Dffuse_ST` scale [4,-1], v<0 sampled the
+    # transparent edge row) and made negative-ST `guang` sample edge columns.
+    uv_wrap_repeat = bool(
+        main_wrap == "repeat"
+        or (
+            use_material_drift
+            and abs(float(mat.get("drift_x", 0.0)))
+            + abs(float(mat.get("drift_y", 0.0)))
+            > 1e-12
+        )
+    )
     uv_cfg = {
         "enabled": bool(uv_m.get("enabled", False)),
         "tilesX": int(uv_m.get("tilesX", 1) or 1),
@@ -1530,12 +1557,7 @@ def build_particle_model(
         "frameOverTime": _curve(uv_m.get("frameOverTime") or {}, 1.0, 0.0, extended=extended),
         "driftX": float(mat.get("drift_x", 0.0)) if use_material_drift else 0.0,
         "driftY": float(mat.get("drift_y", 0.0)) if use_material_drift else 0.0,
-        "wrap": (
-            "repeat"
-            if use_material_drift
-            and abs(float(mat.get("drift_x", 0.0))) + abs(float(mat.get("drift_y", 0.0))) > 1e-12
-            else "clamp"
-        ),
+        "wrap": "repeat" if uv_wrap_repeat else "clamp",
     }
     sm_raw = vel_m.get("speedModifier") or {}
     vel_cfg = {
@@ -1824,6 +1846,19 @@ def build_particle_model(
         model["simulationSpace"] = "world"
     model.update(_texture_st_fields(main_tex, "texture"))
     model.update(_texture_st_fields(mask_tex, "mask"))
+    # Per-slot wrap fallback (2026-12-23): the legacy single `uv.wrap` also
+    # drives mask/raodong sampling; emit overrides only when a slot's material
+    # wrap differs from the legacy value so existing (single-wrap) configs stay
+    # byte-identical.
+    if main_wrap is not None and main_wrap != uv_cfg["wrap"]:
+        model["textureWrap"] = main_wrap
+    mask_wrap = (
+        str(mask_tex.get("wrap"))
+        if isinstance(mask_tex, dict) and mask_tex.get("wrap") in ("repeat", "clamp")
+        else None
+    )
+    if mask_wrap is not None and mask_wrap != uv_cfg["wrap"]:
+        model["maskWrap"] = mask_wrap
     raodong_cfg = _raodong_fields(mat)
     if raodong_cfg is not None:
         model["raodong"] = raodong_cfg

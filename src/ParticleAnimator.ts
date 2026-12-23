@@ -853,6 +853,9 @@ function spawnValue(mm: ParticleMinMax, rng: Rng, t = 0): number {
       return mm.a * cv;
     }
     case 2: {
+      // Unity MinMaxCurve TwoCurves: both curves share the `scalar` multiplier
+      // (`a`); `b` is a constant-mode serialization residue and must not scale
+      // the min curve (else e.g. Colcher_S3 radial speed collapses to b=0).
       const hi =
         mm.keysA && mm.keysA.length > 0
           ? mm.a *
@@ -880,8 +883,8 @@ function spawnValue(mm: ParticleMinMax, rng: Rng, t = 0): number {
         : mm.tailSlope;
       const lo =
         mm.keysB && mm.keysB.length > 0
-          ? mm.b * curveAt(mm.keysB, t, preB, postB, headB, tailB, mm.tangentsB)
-          : mm.b;
+          ? mm.a * curveAt(mm.keysB, t, preB, postB, headB, tailB, mm.tangentsB)
+          : mm.a;
       return lo + (hi - lo) * rng.next();
     }
     case 3:
@@ -935,6 +938,8 @@ function lifeMul(mm: ParticleMinMax, t: number, mix = 0): number {
       );
     }
     case 2: {
+      // Unity MinMaxCurve TwoCurves: both curves share `scalar` (= a); `b` is
+      // a constant-mode residue and must not scale the B (min) curve.
       const hi =
         mm.keysA && mm.keysA.length > 0
           ? mm.a *
@@ -962,8 +967,8 @@ function lifeMul(mm: ParticleMinMax, t: number, mix = 0): number {
         : mm.tailSlope;
       const lo =
         mm.keysB && mm.keysB.length > 0
-          ? mm.b * curveAt(mm.keysB, t, preB, postB, headB, tailB, mm.tangentsB)
-          : mm.b;
+          ? mm.a * curveAt(mm.keysB, t, preB, postB, headB, tailB, mm.tangentsB)
+          : mm.a;
       return lo + (hi - lo) * mix;
     }
     case 3:
@@ -1144,10 +1149,11 @@ function sampleCurveAt(mm: ParticleMinMax, t: number): number {
   if (mode === 2) {
     const hi =
       mm.keysA && mm.keysA.length ? sampleCurveAt({ ...mm, mode: 1 }, t) : mm.a;
+    // TwoCurves: B side shares the same `scalar` (`a`); `mm.b` is a residue.
     const loFields: ParticleMinMax = {
       ...mm,
       mode: 1,
-      a: Number.isFinite(mm.b as number) ? (mm.b as number) : mm.a,
+      a: mm.a,
       keysA: mm.keysB || [],
       pre: Number.isFinite(mm.preB as number) ? (mm.preB as number) : mm.pre,
       post: Number.isFinite(mm.postB as number)
@@ -1735,7 +1741,8 @@ function curveMaxAbsValue(mm: any): number {
     case 1:
       return aOk * keysMax(mm.keysA);
     case 2:
-      return Math.max(aOk * keysMax(mm.keysA), bOk * keysMax(mm.keysB));
+      // TwoCurves: shared `scalar` (`a`) multiplies both sides.
+      return Math.max(aOk * keysMax(mm.keysA), aOk * keysMax(mm.keysB));
     case 3:
       return Math.max(aOk, bOk);
     default:
@@ -3606,30 +3613,40 @@ export class ParticleAnimator {
     }
     this.geometry.setDrawRange(0, 0);
 
-    for (const t of [texture, maskTexture, raodongTexture]) {
-      if (!t) {
-        continue;
-      }
+    // Unity samples each material slot with its own Texture2D wrap mode.
+    // `textureWrap`/`maskWrap` are per-slot overrides; when absent fall back
+    // to the legacy single `uv.wrap` (old configs stay byte-identical).
+    const legacyRepeat = !!meshConfig.uv && meshConfig.uv.wrap === 'repeat';
+    const mainRepeat =
+      meshConfig.textureWrap !== undefined
+        ? meshConfig.textureWrap === 'repeat'
+        : legacyRepeat;
+    const maskRepeat =
+      meshConfig.maskWrap !== undefined
+        ? meshConfig.maskWrap === 'repeat'
+        : legacyRepeat;
+    // P1 Trail Tile / DistributePerSegment 的 u 可超出 [0,1]（弧长×材质 Tiling），
+    // 必须让 S 轴循环采样，否则 clamp 后整条丝带只显示最后一列像素；旧 mode 0 不受影响。
+    const trailRepeatU =
+      this.trailOn &&
+      this.trailTextureMode >= 1 &&
+      this.trailTextureMode <= 4;
+    const applyWrap = (
+      t: THREE.Texture | null | undefined,
+      repeatS: boolean,
+      repeatT: boolean
+    ) => {
+      if (!t) return;
       t.premultiplyAlpha = false;
       t.generateMipmaps = false;
       t.minFilter = THREE.LinearFilter;
       t.magFilter = THREE.LinearFilter;
-      // wrap 见 config.type.ts 的 `uv.wrap` 说明（工程侧适配决定，UnityPy 未暴露该字段）
-      // P1 Trail Tile / DistributePerSegment 的 u 可超出 [0,1]（弧长×材质 Tiling），
-      // 必须让 S 轴循环采样，否则 clamp 后整条丝带只显示最后一列像素；旧 mode 0 不受影响。
-      const trailRepeatU =
-        this.trailOn &&
-        this.trailTextureMode >= 1 &&
-        this.trailTextureMode <= 4;
-      t.wrapS =
-        trailRepeatU || (meshConfig.uv && meshConfig.uv.wrap === 'repeat')
-          ? THREE.RepeatWrapping
-          : THREE.ClampToEdgeWrapping;
-      t.wrapT =
-        meshConfig.uv && meshConfig.uv.wrap === 'repeat'
-          ? THREE.RepeatWrapping
-          : THREE.ClampToEdgeWrapping;
-    }
+      t.wrapS = repeatS ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+      t.wrapT = repeatT ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+    };
+    applyWrap(texture, trailRepeatU || mainRepeat, mainRepeat);
+    applyWrap(maskTexture, maskRepeat, maskRepeat);
+    applyWrap(raodongTexture, legacyRepeat, legacyRepeat);
     if (this.trailSep) {
       for (const t of [trailTexture, trailMaskTexture]) {
         if (!t) continue;

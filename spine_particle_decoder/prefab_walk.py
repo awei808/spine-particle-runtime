@@ -159,12 +159,14 @@ class _WalkContext:
         candidates: list[str],
         *,
         from_entity: bool = False,
+        normalize_root_scale: bool = False,
     ) -> None:
         self.store = store
         self.bundle_rel = bundle_rel
         self.bundle_env = bundle_env
         self.candidates = candidates
         self.from_entity = from_entity
+        self.normalize_root_scale = normalize_root_scale
         self.images: list[dict[str, Any]] = []
         self.spines: list[dict[str, Any]] = []
         self.particles: list[dict[str, Any]] = []
@@ -193,6 +195,8 @@ class _WalkContext:
         path: str,
         cur_order: int | None,
         parent_active: bool = True,
+        active_mask: dict[str, Any] | None = None,
+        motions: tuple[dict[str, Any], ...] = (),
     ) -> None:
         go = self.bundle_env.obj(go_pid)
         if go is None:
@@ -255,6 +259,12 @@ class _WalkContext:
             f = _rect_transform_fields(rt_tt)
             lp = f["local_position"]
             ls = f["local_scale"]
+            if depth == 0 and self.normalize_root_scale:
+                if any(abs(float(v) - 1.0) > 1e-6 for v in ls):
+                    self.warnings.append(
+                        f"root scale {tuple(round(float(v), 6) for v in ls)} normalized to 1"
+                    )
+                    ls = (1.0, 1.0, 1.0)
             lr = f["local_rotation"]
             if is_rect:
                 ap = rt_tt.get("m_AnchoredPosition") or {}
@@ -292,6 +302,70 @@ class _WalkContext:
         zdeg = z_deg_of(wq)
         cdxw, cdyw, _ = qrot(wq, (cdx * wsx, cdy * wsy, 0.0))
         img_cx, img_cy = wx + cdxw, wy + cdyw
+
+        # --- Unity UI Mask / RectMask2D + TweenPosition (2026-12-23) --------
+        # A `Mask` node clips its descendant graphics to its RectTransform.
+        # Its own Image is only drawn when `m_ShowMaskGraphic` is true
+        # (otherwise it is just the stencil shape and must not be exported as a
+        # normal layer).  NGUI `TweenPosition` moves a whole subtree; decode it
+        # as a per-layer translation animation instead of dropping it as an
+        # unknown MonoBehaviour (Akaset_S5 clouds).
+        node_mask: dict[str, Any] | None = None
+        skip_image_for_mask = False
+        node_tween: dict[str, Any] | None = None
+        for ctn, co, ctt, sn in comps:
+            is_mask_comp = ctn in ("Mask", "RectMask2D") or (
+                ctn == "MonoBehaviour" and sn in ("Mask", "RectMask2D")
+            )
+            if is_mask_comp and ctt.get("m_Enabled", 1):
+                if effective_active and is_rect and rect_w > 0.0 and rect_h > 0.0:
+                    show_graphic = ctt.get("m_ShowMaskGraphic", 1)
+                    try:
+                        show_graphic = bool(int(show_graphic))
+                    except (TypeError, ValueError):
+                        show_graphic = bool(show_graphic)
+                    node_mask = {
+                        "cx": img_cx,
+                        "cy": img_cy,
+                        "half_w": rect_w * abs(wsx) * 0.5,
+                        "half_h": rect_h * abs(wsy) * 0.5,
+                        "deg": zdeg,
+                        "path": cur_path,
+                        "kind": "Mask" if (sn == "Mask" or ctn == "Mask") else "RectMask2D",
+                    }
+                    if (sn == "Mask" or ctn == "Mask") and not show_graphic:
+                        skip_image_for_mask = True
+            if ctn == "MonoBehaviour" and sn == "TweenPosition" and ctt.get("m_Enabled", 1):
+                try:
+                    dur = float(ctt.get("duration", 0.0) or 0.0)
+                    frm = ctt.get("from") or {}
+                    to = ctt.get("to") or {}
+                    fx, fy = float(frm.get("x", 0.0)), float(frm.get("y", 0.0))
+                    tx, ty = float(to.get("x", 0.0)), float(to.get("y", 0.0))
+                    if dur > 1e-6 and (abs(tx - fx) > 1e-9 or abs(ty - fy) > 1e-9):
+                        method = int(ctt.get("method", 0) or 0)
+                        if method != 0:
+                            msg = (
+                                f"TweenPosition {cur_path}: method={method} is not "
+                                "implemented; using linear interpolation"
+                            )
+                            if msg not in self.warnings:
+                                self.warnings.append(msg)
+                        dxw, dyw, _ = qrot(
+                            pq, ((tx - fx) * pscale[0], (ty - fy) * pscale[1], 0.0)
+                        )
+                        node_tween = {
+                            "dx": dxw,
+                            "dy": dyw,
+                            "duration": dur,
+                            "style": int(ctt.get("style", 0) or 0),
+                            "delay": float(ctt.get("delay", 0.0) or 0.0),
+                            "path": cur_path,
+                        }
+                except (TypeError, ValueError):
+                    pass
+        child_mask = node_mask or active_mask
+        image_motions = motions + ((node_tween,) if node_tween is not None else ())
 
         mono_ord: int | None = None
         canv_ord: int | None = None
@@ -394,11 +468,16 @@ class _WalkContext:
             if not effective_active:
                 # Still record inactive Image nodes so a profile can opt in;
                 # all other components are ignored.
-                if ctn == "MonoBehaviour" and "m_Sprite" in ctt and sn == "Image":
+                if (
+                    not skip_image_for_mask
+                    and ctn == "MonoBehaviour"
+                    and "m_Sprite" in ctt
+                    and sn == "Image"
+                ):
                     self._record_image(
                         name, cur_path, node_order, node_dfs, wx, wy, wsx, wsy, wq, is_rect,
                         rect_w, rect_h, piv, cdxw, cdyw, img_cx, img_cy, co, ctt, sn, active,
-                        spin_deg_per_sec,
+                        spin_deg_per_sec, active_mask, image_motions,
                     )
                 continue
             if ctn == "SpriteRenderer":
@@ -409,18 +488,23 @@ class _WalkContext:
                     )
                 continue
             if ctn == "MonoBehaviour":
-                if "m_Sprite" in ctt and sn in ("Image", "RawImage") and ctt.get("m_Enabled", 1):
+                if (
+                    not skip_image_for_mask
+                    and "m_Sprite" in ctt
+                    and sn in ("Image", "RawImage")
+                    and ctt.get("m_Enabled", 1)
+                ):
                     self._record_image(
                         name, cur_path, node_order, node_dfs, wx, wy, wsx, wsy, wq, is_rect,
                         rect_w, rect_h, piv, cdxw, cdyw, img_cx, img_cy, co, ctt, sn, active,
-                        spin_deg_per_sec,
+                        spin_deg_per_sec, active_mask, image_motions,
                     )
-                elif sn == "RawImage" and ctt.get("m_Enabled", 1):
+                elif not skip_image_for_mask and sn == "RawImage" and ctt.get("m_Enabled", 1):
                     # RawImage binds a Texture2D directly (no Sprite asset).
                     self._record_image(
                         name, cur_path, node_order, node_dfs, wx, wy, wsx, wsy, wq, is_rect,
                         rect_w, rect_h, piv, cdxw, cdyw, img_cx, img_cy, co, ctt, sn, active,
-                        spin_deg_per_sec,
+                        spin_deg_per_sec, active_mask, image_motions,
                     )
                 elif "skeletonDataAsset" in ctt and ctt.get("m_Enabled", 1):
                     node_has_spine = True
@@ -538,6 +622,8 @@ class _WalkContext:
                     cur_path,
                     node_order,
                     effective_active,
+                    child_mask,
+                    image_motions,
                 )
 
     def _record_canvas_scaler(
@@ -669,6 +755,8 @@ class _WalkContext:
         sn: str,
         active: bool,
         spin_deg_per_sec: float | None = None,
+        mask: dict[str, Any] | None = None,
+        motions: tuple[dict[str, Any], ...] = (),
     ) -> None:
         sp = self._raw_image_sprite(ctt) if sn == "RawImage" else self._resolve_sprite(co, ctt)
         if sp is None:
@@ -693,37 +781,40 @@ class _WalkContext:
         cx = img_cx + odx
         cy = img_cy + ody
         col = ctt.get("m_Color") or {}
-        self.images.append(
-            {
-                "node_name": name,
-                "path": cur_path,
-                "order": order if order is not None else 0,
-                "dfs": dfs,
-                "image_seq": seq,
-                "active": active,
-                "component": sn,
-                "sprite": sp,
-                "ui_x": cx,
-                "ui_y": cy,
-                "ui_w": vis_w,
-                "ui_h": vis_h,
-                "rect_w": rect_w,
-                "rect_h": rect_h,
-                "wscale": (wsx, wsy),
-                "zdeg": z_deg_of(wq),
-                "color": [
-                    float(col.get("r", 1.0)),
-                    float(col.get("g", 1.0)),
-                    float(col.get("b", 1.0)),
-                    float(col.get("a", 1.0)),
-                ],
-                "image_type": int(ctt.get("m_Type", 0) or 0),
-                "border": sp["border"],
-                "crop": sp.get("crop"),
-                "spin_deg_per_sec": float(spin_deg_per_sec) if spin_deg_per_sec is not None else 0.0,
-                "limit_edge": _limit_edge_of(name),
-            }
-        )
+        image_record: dict[str, Any] = {
+            "node_name": name,
+            "path": cur_path,
+            "order": order if order is not None else 0,
+            "dfs": dfs,
+            "image_seq": seq,
+            "active": active,
+            "component": sn,
+            "sprite": sp,
+            "ui_x": cx,
+            "ui_y": cy,
+            "ui_w": vis_w,
+            "ui_h": vis_h,
+            "rect_w": rect_w,
+            "rect_h": rect_h,
+            "wscale": (wsx, wsy),
+            "zdeg": z_deg_of(wq),
+            "color": [
+                float(col.get("r", 1.0)),
+                float(col.get("g", 1.0)),
+                float(col.get("b", 1.0)),
+                float(col.get("a", 1.0)),
+            ],
+            "image_type": int(ctt.get("m_Type", 0) or 0),
+            "border": sp["border"],
+            "crop": sp.get("crop"),
+            "spin_deg_per_sec": float(spin_deg_per_sec) if spin_deg_per_sec is not None else 0.0,
+            "limit_edge": _limit_edge_of(name),
+        }
+        if mask is not None:
+            image_record["mask_rect"] = dict(mask)
+        if motions:
+            image_record["motions"] = [dict(m) for m in motions]
+        self.images.append(image_record)
 
     def _record_sprite_renderer(
         self,
@@ -893,12 +984,28 @@ def walk_prefab_scene(
     bg_asset_path: str,
     entity_asset_path: str | None,
     candidates: list[str],
+    normalize_root_scale: bool = False,
 ) -> dict[str, Any]:
-    """Walk the background prefab and (optionally) the SoulAction entity prefab."""
+    """Walk the background prefab and (optionally) the SoulAction entity prefab.
+
+    ``normalize_root_scale`` treats the prefab root's `RectTransform` scale as
+    identity (descendant coordinates/scales are divided by it).  Action-effect
+    prefabs are spawned by the game under its own mount transform; a stray
+    root scale is an authoring/parenting artifact, not a world-space scale
+    (Freesia_S5 `FX_Freesia_S5_Background_Touch01` ships root scale 1.775253 =
+    1 / main spine `ui_per_spine`, which previously expanded all 4 particles
+    out of frame and grew the crack to several screens).
+    """
     bundle_rel = "03_prefabs/art_prefabs.ab"
     bundle_env = store.get(bundle_rel)
     path, root_pid = find_prefab(store, bg_asset_path, bundle_rel)
-    ctx = _WalkContext(store, bundle_rel, bundle_env, candidates)
+    ctx = _WalkContext(
+        store,
+        bundle_rel,
+        bundle_env,
+        candidates,
+        normalize_root_scale=normalize_root_scale,
+    )
     ctx.walk(root_pid, 0, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (0.0, 0.0, 0.0, 1.0), (1700.0, 750.0), (0.5, 0.5), "", 0)
 
     point_root = ctx.point_root

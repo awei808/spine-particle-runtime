@@ -177,12 +177,16 @@ def _describe_texture(
     tt = read_typetree(obj)
     settings = tt.get("m_TextureSettings") or {}
     wrap_u = int(settings.get("m_WrapU", settings.get("m_WrapMode", 1)) or 0)
+    wrap_v = int(settings.get("m_WrapV", settings.get("m_WrapU", settings.get("m_WrapMode", 1))) or 0)
     name = str(tt.get("m_Name") or obj.peek_name() or f"tex_{obj.path_id}")
     return {
         "name": name,
         "bundle": rel,
         "pid": int(obj.path_id),
-        "wrap": "repeat" if wrap_u == 0 else "clamp",
+        # Unity TextureWrapMode: 0 Repeat / 1 Clamp / 2 Mirror / 3 MirrorOnce.
+        # The engine has one boolean wrap mode; any mirrored/clamped axis falls
+        # back to clamp so edge pixels stay edge pixels.
+        "wrap": "repeat" if wrap_u == 0 and wrap_v == 0 else "clamp",
     }
 
 
