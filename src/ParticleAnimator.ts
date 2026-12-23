@@ -2201,6 +2201,13 @@ type Particle = {
   /** 本粒子是否启用 3D 轴投影（`startRotation3D` 或 `rotationSeparateAxes` X/Y 非零） */
   tiltOn: boolean;
   /**
+   * `tiltOn` 基是否位于**节点本地坐标系**（`nodeQuat` + `RenderAlignment=Local`
+   * + startRotation3D 时按 Unity 实际语义：先本地 `Ry(-ry)·Rx(-rx)·Rz(rot)`，
+   * 再乘节点四元数；旧 2D 投影口径会丢掉节点 axes 的 Z 分量导致四元数把
+   * 羽毛压成零面积 —— Freesia_S5 `yumao` startRotationX=90°）。
+   */
+  tiltLocal: boolean;
+  /**
    * P1 `ringBufferMode=1 (PauseUntilReplaced)`：是否**已经**停在寿命末态。
    * 到达寿命的那一帧仍参与一次积分（让末态位置走到 age=life），下一帧起跳过模拟。
    */
@@ -4721,6 +4728,7 @@ export class ParticleAnimator {
       tyy,
       tyz,
       tiltOn,
+      tiltLocal: tiltOn && this.hasNq && this.rAlignLocal,
       ringPaused: false,
       clampLimit: c.clamp.enabled
         ? spawnValue(c.clamp.magnitude, r) * s * u
@@ -5711,6 +5719,7 @@ export class ParticleAnimator {
         p.tyy = Yy;
         p.tyz = Yz;
         p.tiltOn = true;
+        p.tiltLocal = false;
         p.rot = 0;
       }
     }
@@ -8599,6 +8608,24 @@ export class ParticleAnimator {
           if (meshVel) {
             px = mv00 * lx0 + mv01 * ly0;
             py = mv10 * lx0 + mv11 * ly0;
+          } else if (useNqLocal && p.tiltOn && p.tiltLocal) {
+            /**
+             * 节点本地坐标系下的 3D startRotation（Unity 2022.3 BakeMesh 实测）：
+             * 先本地 Rz(rot)，再本地 Ry(-ry)·Rx(-rx)（旧 p.txx.. 存的是相机系
+             * Ry(+ry)·Rx(+rx)，z 分量符号相反 ⇒ 取 txz/tyz 的负值），最后乘
+             * nodeQuat 并列完整 3D 轴（含 qY/qZ 的屏幕投影）—— 不能只投影 qX/qY。
+             * Freesia_S5 yumao（rx=90°, q1 把本地 Y 映射到 +Z）这样才能得到
+             * 满面积的羽毛四边形（旧路径把 Y 压成 0 → 整层不可见）。
+             */
+            const lxR = lx0 * cs - ly0 * sn;
+            const lyR = lx0 * sn + ly0 * cs;
+            const vx = lxR * p.txx + lyR * p.tyx;
+            const vy = lxR * p.txy + lyR * p.tyy;
+            const vz = -(lxR * p.txz + lyR * p.tyz);
+            px =
+              vx * this.nbxX + vy * this.nbyX + vz * this.nbzX;
+            py =
+              vx * this.nbxY + vy * this.nbyY + vz * this.nbzY;
           } else {
             /** P1 3D 轴投影：本地 X/Y 基经相机系 X/Y 旋转后投影到屏幕（缺省不读） */
             const lx = p.tiltOn ? lx0 * p.txx + ly0 * p.tyx : lx0;
@@ -8650,16 +8677,29 @@ export class ParticleAnimator {
           const sy = QUAD_SY[q];
           const lx0 = sx * aXX + sy * aYX + ox;
           const ly0 = sx * aXY + sy * aYY + oy;
-          /** P1 3D 轴投影：本地 X/Y 基经相机系 X/Y 旋转后投影到屏幕（缺省不读） */
-          const lx = p.tiltOn ? lx0 * p.txx + ly0 * p.tyx : lx0;
-          const ly = p.tiltOn ? lx0 * p.txy + ly0 * p.tyy : ly0;
-          let px = lx * cs - ly * sn;
-          let py = lx * sn + ly * cs;
-          if (useNqLocal) {
-            const nx = this.nbxX * px + this.nbyX * py;
-            const ny = this.nbxY * px + this.nbyY * py;
-            px = nx;
-            py = ny;
+          let px: number;
+          let py: number;
+          if (useNqLocal && p.tiltOn && p.tiltLocal) {
+            // 节点本地 3D startRotation → nodeQuat 完整 3D 投影（见 mesh 分支注释）
+            const lxR = lx0 * cs - ly0 * sn;
+            const lyR = lx0 * sn + ly0 * cs;
+            const vx = lxR * p.txx + lyR * p.tyx;
+            const vy = lxR * p.txy + lyR * p.tyy;
+            const vz = -(lxR * p.txz + lyR * p.tyz);
+            px = vx * this.nbxX + vy * this.nbyX + vz * this.nbzX;
+            py = vx * this.nbxY + vy * this.nbyY + vz * this.nbzY;
+          } else {
+            /** P1 3D 轴投影：本地 X/Y 基经相机系 X/Y 旋转后投影到屏幕（缺省不读） */
+            const lx = p.tiltOn ? lx0 * p.txx + ly0 * p.tyx : lx0;
+            const ly = p.tiltOn ? lx0 * p.txy + ly0 * p.tyy : ly0;
+            px = lx * cs - ly * sn;
+            py = lx * sn + ly * cs;
+            if (useNqLocal) {
+              const nx = this.nbxX * px + this.nbyX * py;
+              const ny = this.nbxY * px + this.nbyY * py;
+              px = nx;
+              py = ny;
+            }
           }
           pos[n * 3 + 0] = cx + px;
           pos[n * 3 + 1] = cy + py;
