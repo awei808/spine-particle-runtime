@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .errors import PipelineError
 from .asset_refs import pptr_info, read_typetree, resolve_pptr, script_name
@@ -160,6 +160,8 @@ class _WalkContext:
         *,
         from_entity: bool = False,
         normalize_root_scale: bool = False,
+        seq: list[int] | None = None,
+        after_children: Callable[[str, str, int, int | None], None] | None = None,
     ) -> None:
         self.store = store
         self.bundle_rel = bundle_rel
@@ -180,7 +182,11 @@ class _WalkContext:
         self.canvas_scaler_depth: int | None = None
         self.hit_areas: list[dict[str, Any]] = []
         self.warnings: list[str] = []
-        self._node_seq = 0
+        # Shared across the background and entity walks so `dfs` is one global
+        # pre-order sequence over the combined hierarchy (not two independent
+        # counters that cannot be compared).
+        self._seq = seq if seq is not None else [0]
+        self._after_children = after_children
         self._image_seq = 0
 
     def walk(
@@ -404,8 +410,8 @@ class _WalkContext:
             else (sg_ord if sg_ord is not None else (canv_ord if canv_ord is not None else cur_order))
         )
 
-        self._node_seq += 1
-        node_dfs = self._node_seq
+        self._seq[0] += 1
+        node_dfs = self._seq[0]
 
         if (
             not self.from_entity
@@ -625,6 +631,9 @@ class _WalkContext:
                     child_mask,
                     image_motions,
                 )
+
+        if self._after_children is not None:
+            self._after_children(cur_path, name, depth, node_order)
 
     def _record_canvas_scaler(
         self, ctt: dict[str, Any], cur_path: str, name: str, depth: int
@@ -999,22 +1008,38 @@ def walk_prefab_scene(
     bundle_rel = "03_prefabs/art_prefabs.ab"
     bundle_env = store.get(bundle_rel)
     path, root_pid = find_prefab(store, bg_asset_path, bundle_rel)
-    ctx = _WalkContext(
-        store,
-        bundle_rel,
-        bundle_env,
-        candidates,
-        normalize_root_scale=normalize_root_scale,
-    )
-    ctx.walk(root_pid, 0, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (0.0, 0.0, 0.0, 1.0), (1700.0, 750.0), (0.5, 0.5), "", 0)
+    seq = [0]
+    entity_mounted = False
 
-    point_root = ctx.point_root
-    spine_scale = ctx.spine_scale_local or (0.1, 0.1, 1.0)
+    def mount_entity(mount_order: int | None) -> None:
+        """Walk the entity prefab in place, sharing the background DFS counter.
 
-    if entity_asset_path and point_root is not None:
+        The entity prefab is instantiated under
+        ``Point_Root/SoulSpineCell/SpineRoot`` in the game.  Walking it at that
+        point in the background tree gives every node one global pre-order
+        sequence (``dfs``) across both prefabs; ``SortedComponentOrder``
+        (``order``) stays the primary key.  Previously the entity prefab used
+        its own counter starting at 0, so its nodes could not be compared with
+        background nodes (e.g. Satya_S2's chair image vs character spine).
+        """
+        nonlocal entity_mounted
+        if entity_mounted or not entity_asset_path:
+            return
+        point_root = ctx.point_root
+        if point_root is None:
+            return
+        entity_mounted = True
         try:
             ent_path, ent_pid = find_prefab(store, entity_asset_path, bundle_rel)
-            ent_ctx = _WalkContext(store, bundle_rel, bundle_env, candidates, from_entity=True)
+            ent_ctx = _WalkContext(
+                store,
+                bundle_rel,
+                bundle_env,
+                candidates,
+                from_entity=True,
+                seq=seq,
+            )
+            spine_scale = ctx.spine_scale_local or (0.1, 0.1, 1.0)
             base_scale = (
                 point_root["wsx"] * spine_scale[0],
                 point_root["wsy"] * spine_scale[1],
@@ -1029,7 +1054,7 @@ def walk_prefab_scene(
                 point_root["rect_size"],
                 point_root["pivot"],
                 "Point_Root/SoulSpineCell/SpineRoot",
-                point_root.get("order"),
+                mount_order if mount_order is not None else point_root.get("order"),
             )
             for sp in ent_ctx.spines:
                 sp["from_entity"] = True
@@ -1065,6 +1090,34 @@ def walk_prefab_scene(
                 ctx.canvas_scaler = ent_ctx.canvas_scaler
         except Exception as exc:
             ctx.warnings.append(f"entity prefab walk failed: {type(exc).__name__}: {exc}")
+
+    def after_children(path: str, name: str, depth: int, node_order: int | None) -> None:
+        if entity_mounted or not entity_asset_path or ctx.point_root is None:
+            return
+        # If the background prefab really contains the mount node, mount there.
+        if path.endswith("Point_Root/SoulSpineCell/SpineRoot"):
+            mount_entity(node_order)
+        elif depth == 1 and name == "Point_Root":
+            # Background prefabs normally do not contain SoulSpineCell/SpineRoot;
+            # the game instantiates the entity prefab there at runtime (last
+            # child), so append it after Point_Root's own children.
+            mount_entity(node_order)
+
+    ctx = _WalkContext(
+        store,
+        bundle_rel,
+        bundle_env,
+        candidates,
+        normalize_root_scale=normalize_root_scale,
+        seq=seq,
+        after_children=after_children,
+    )
+    ctx.walk(root_pid, 0, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (0.0, 0.0, 0.0, 1.0), (1700.0, 750.0), (0.5, 0.5), "", 0)
+    if not entity_mounted and entity_asset_path and ctx.point_root is not None:
+        mount_entity(ctx.point_root.get("order"))
+
+    point_root = ctx.point_root
+    spine_scale = ctx.spine_scale_local or (0.1, 0.1, 1.0)
 
     return {
         "prefab_path": path,
