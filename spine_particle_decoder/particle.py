@@ -1890,6 +1890,15 @@ def build_particle_model(
         model["gravityModifier"] = gravity_modifier
     if gravity_curve is not None:
         model["gravityModifierCurve"] = gravity_curve
+    if abs(gravity_modifier) > 1e-9 or gravity_curve is not None:
+        # UI Canvas inverse scale (design px per Unity world unit): Physics.gravity
+        # is in Unity world units, while particle local velocities/sizes are in
+        # prefab design pixels -> gravity must be multiplied by this factor in
+        # the runtime (default 30 for this game's UI Canvas hierarchy). Omitted
+        # for zero-gravity systems and legacy/canvas-less configs (= 1).
+        gu = float(ui_canvas_inverse_scale)
+        if math.isfinite(gu) and gu > 0 and abs(gu - 1.0) > 1e-9:
+            model["gravityUnitScale"] = round(gu, 6)
     if start_delay_curve is not None:
         model["startDelayCurve"] = start_delay_curve
     trail_cfg = _trail_config(ps, model.get("startLifetime"))

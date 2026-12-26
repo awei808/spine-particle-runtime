@@ -341,10 +341,7 @@ function extendMeshU(
     }
   }
   if (patterns.length < 2) return null;
-  const extraCols = Math.min(
-    64,
-    Math.max(1, Math.round(extraU * (nu - 1)))
-  );
+  const extraCols = Math.min(64, Math.max(1, Math.round(extraU * (nu - 1))));
   if (extraCols > 64) return null;
   const nsU = nu + extraCols;
   if (nsU * nvd > 65535) return null;
@@ -2976,9 +2973,20 @@ export class ParticleAnimator {
     // 特效等 ensureStarted()/restart() 起播时再抽，避免多消耗一次无用的 rng。
     this.startDelayVal = this.started ? this.sampleStartDelay() : 0;
     this.gravCurve = sanitizeMinMax(meshConfig.gravityModifierCurve);
+    /**
+     * UI Canvas 逆缩放（设计像素 / Unity 世界单位）：`Physics.gravity` 是 Unity
+     * 世界单位，粒子速度/尺寸是 prefab 设计像素单位 ⇒ 重力需乘该因子（本项目 30）。
+     * 缺省 1 保持旧 config 逐位不变；不乘节点 `localScale`（节点缩放世界位移不变）。
+     */
+    const guRaw = meshConfig.gravityUnitScale;
+    const gravityUnitScale =
+      typeof guRaw === 'number' && Number.isFinite(guRaw) && guRaw > 0
+        ? guRaw
+        : 1;
     this.gravCurveScale =
       -9.81 *
-      (Number.isFinite(meshConfig.unitScale) ? meshConfig.unitScale : 1);
+      (Number.isFinite(meshConfig.unitScale) ? meshConfig.unitScale : 1) *
+      gravityUnitScale;
     /**
      * 节点世界四元数 → 本地三轴在屏幕上的投影。仅在 config 显式提供 `nodeQuat`
      * 时启用（缺省走旧的 `nodeRotZ` 2D 口径，已有工程逐位不变）。
@@ -3042,7 +3050,8 @@ export class ParticleAnimator {
         ? 0
         : -gravMod *
           9.81 *
-          (Number.isFinite(meshConfig.unitScale) ? meshConfig.unitScale : 1);
+          (Number.isFinite(meshConfig.unitScale) ? meshConfig.unitScale : 1) *
+          gravityUnitScale;
 
     /* ── P2「按速度与力」的开关预计算（缺省全关 ⇒ 旧 config 逐位无影响）──
      *
@@ -3609,9 +3618,7 @@ export class ParticleAnimator {
     // P1 Trail Tile / DistributePerSegment 的 u 可超出 [0,1]（弧长×材质 Tiling），
     // 必须让 S 轴循环采样，否则 clamp 后整条丝带只显示最后一列像素；旧 mode 0 不受影响。
     const trailRepeatU =
-      this.trailOn &&
-      this.trailTextureMode >= 1 &&
-      this.trailTextureMode <= 4;
+      this.trailOn && this.trailTextureMode >= 1 && this.trailTextureMode <= 4;
     const applyWrap = (
       t: THREE.Texture | null | undefined,
       repeatS: boolean,
@@ -3964,9 +3971,7 @@ export class ParticleAnimator {
               ? [
                   '    float a = m * m02 * tex.a * vStartCol.a * uTint.a * uAlphe;',
                 ]
-              : [
-                  '    float a = m * tex.a * vStartCol.a * uTint.a * uAlphe;',
-                ]),
+              : ['    float a = m * tex.a * vStartCol.a * uTint.a * uAlphe;']),
             '    gl_FragColor = vec4(c, a * vAlpha * fade);',
             '  }',
           ]),
@@ -4906,9 +4911,82 @@ export class ParticleAnimator {
       );
       return { x: w[0], y: w[1], z: w[2] };
     };
-    if (st === 10 || st === 0 || st === 2) {
+    /**
+     * 节点四元数是否把本地 XY 平面**掰出屏幕平面**：`nbz` = 本地 +Z 的世界方向，
+     * 其屏幕分量非 0 ⇒ 本地 XY 面与屏幕面不平行（如 Aurora_S3 `star` 的 −90°X
+     * 与 Lilyiro_S3 `particle1` 的斜四元数）。仅旋转在屏幕内的节点（绕 Z / 180°Y）
+     * 保持旧 2D 圆盘族路径逐位不变。
+     */
+    const nqOutOfPlane =
+      useNq && (Math.abs(this.nbzX) > 1e-6 || Math.abs(this.nbzY) > 1e-6);
+    if ((st === 0 || st === 2) && nqOutOfPlane) {
+      /**
+       * ── 3D 球族（Sphere 0 / Hemisphere 2）：倾斜节点按真实三维体采样（2026-12-26）──
+       *
+       * Unity 2022.3 实测（`ParticleProbe4` + `AuroraStarProbe`）：
+       *   · `Sphere(0)`：球体内体积均匀取点，方向 = 从球心沿采样方向的**三维单位**向量；
+       *   · `Hemisphere(2)`：同一球体的 **本地 z ≥ 0** 半边（probe：z=0..+0.976），
+       *     方向同样是三维径向单位向量。**不是**本地 XY 平面上的圆盘。
+       *
+       * 旧实现在圆盘族分支里把 Sphere/Hemisphere 一律按本地 XY 平面圆盘采样：仅当
+       * 节点本地 XY 面正对屏幕时才**不至于投影塌陷**（面积均匀圆盘/未缩短的速度仍
+       * 只是旧 2D 兼容口径，并非完整三维语义；平面节点继续走旧支以保既有产物零回归）。
+       * 节点四元数把本地 Z 轴转进屏幕时（Aurora_S3 `star`：
+       * `nodeQuat=[0,-√2/2,-√2/2,0]`，本地 Z → 屏幕 +Y），2D 圆盘被压成**一条水平线**
+       * —— 火花的半球爆散挤成一条横线（用户报告的"左上角横着展开的多色粒子"）。
+       * 倾斜时按三维取样再经 `nodeQuat` 投影到屏幕（与 Box/Cone 的 `nodeQuat` 路径同口径）。
+       *
+       * 半径厚度按**体积**均匀：`ρ = R·((1−th)³ + u·(1−(1−th)³))^(1/3)`
+       * （Probe4：th=1 时 r<0.5 占 13% ≈ 0.5³；而圆盘的面均匀 √u 会是 25%）。
+       * `arcMode === 3`（BurstSpread）沿用圆盘族已定案的口径：`ρ ≡ rad`（不看厚度、
+       * 不抽半径 RNG，`chexiang` 摩天轮靠这条），只把方位角按批次均布。
+       * 方向抽签 = 球面均匀立体角（`uz` 在 [0,1] 半球 / [-1,1] 全球均匀），
+       * Φ 仍遵循 `arc / arcMode`。方向**不乘** `m_Scale`（沿用圆盘族 2D 口径；当前
+       * 非等比缩放的倾斜球 startSpeed 均为 0，若将来有速度再按 Unity 实测校准）。
+       */
+      const rad = sh.radius || 0; // prefab 本地单位（后面统一乘 s*u）
+      let phi3: number;
+      let rho3: number;
+      if (sh.arcMode === 3) {
+        phi3 =
+          (this.emittedInBatch / Math.max(1, this.batchCount)) *
+          (sh.arc ?? 360) *
+          DEG2RAD;
+        rho3 = rad;
+      } else {
+        const th3 = Math.min(1, Math.max(0, sh.radiusThickness ?? 1));
+        const lo3 = 1 - th3;
+        rho3 =
+          rad * Math.cbrt(lo3 * lo3 * lo3 + r.next() * (1 - lo3 * lo3 * lo3));
+        phi3 = r.next() * (sh.arc ?? 360) * DEG2RAD;
+      }
+      const uz3 = st === 2 ? r.next() : r.next() * 2 - 1;
+      const sinT3 = Math.sqrt(Math.max(0, 1 - uz3 * uz3));
+      const ux3 = Math.cos(phi3) * sinT3;
+      const uy3 = Math.sin(phi3) * sinT3;
+      const rpx = rpaOff(scX);
+      const rpy = rpaOff(scY);
+      const rpz = rpaOff(scZ);
+      const lx3 = ux3 * rho3 * scX + (rpa > 0 ? rpx : 0);
+      const ly3 = uy3 * rho3 * scY + (rpa > 0 ? rpy : 0);
+      const lz3 = uz3 * rho3 * scZ + (rpa > 0 ? rpz : 0);
+      const q3 = placeNq(lx3, ly3, lz3);
+      p.x = q3.x * s * u;
+      p.y = q3.y * s * u;
+      p.z = q3.z * s * u;
+      p.localRot = rot;
+      const spd3 = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
+      const d3 = dirNq(ux3, uy3, uz3);
+      p.vx = d3.x * spd3;
+      p.vy = d3.y * spd3;
+      p.vz = d3.z * spd3;
+    } else if (st === 10 || st === 0 || st === 2) {
       /**
        * ── 圆盘族：`Circle(10)` / `Sphere(0)` / `Hemisphere(2)`（+ 已折叠的 shell 变体）──
+       *
+       * ⚠️ 仅限**本地 XY 面正对屏幕**的节点（`nqOutOfPlane === false`，含无 `nodeQuat`
+       * 的旧路径）走本支的平面圆盘采样；倾斜节点上的 Sphere/Hemisphere 已由上一条
+       * 3D 分支处理（否则 2D 圆盘会被投影成一条线）。
        *
        * ★★ 为什么三者在 2D 里共用一支（2026-10-16，P1「补形状族」）：
        *
@@ -8402,10 +8480,8 @@ export class ParticleAnimator {
             const vx = lxR * p.txx + lyR * p.tyx;
             const vy = lxR * p.txy + lyR * p.tyy;
             const vz = -(lxR * p.txz + lyR * p.tyz);
-            px =
-              vx * this.nbxX + vy * this.nbyX + vz * this.nbzX;
-            py =
-              vx * this.nbxY + vy * this.nbyY + vz * this.nbzY;
+            px = vx * this.nbxX + vy * this.nbyX + vz * this.nbzX;
+            py = vx * this.nbxY + vy * this.nbyY + vz * this.nbzY;
           } else {
             /** P1 3D 轴投影：本地 X/Y 基经相机系 X/Y 旋转后投影到屏幕（缺省不读） */
             const lx = p.tiltOn ? lx0 * p.txx + ly0 * p.tyx : lx0;

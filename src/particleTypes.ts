@@ -417,7 +417,9 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    *   下重力加速度**不随 `localScale` 放大** —— scale=1 与 scale=30 的粒子**世界位移**
    *   完全相同（1 s 位移 −0.250155；`Particle.velocity` 是 local 值、随 scale 反比缩放，
    *   恰好抵消）。真正的换算只有 `unitScale`（prefab 单位→引擎世界单位）：
-   *   世界加速度 = `−gravityModifier × 9.81 × unitScale`。
+   *   世界加速度 = `−gravityModifier × 9.81 × unitScale`；若配置带
+   *   `gravityUnitScale`（UI Canvas 逆缩放，默认 30）再乘该因子：
+   *   `−gravityModifier × 9.81 × unitScale × gravityUnitScale`。
    *   旧实现多乘了 `localScale`（S6 花瓣 scale=30 ⇒ 重力强 30 倍）。
    *
    * ⚠️ 假设：`Physics.gravity` 保持 Unity 默认 (0, −9.81, 0)。
@@ -440,6 +442,19 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    * `localScale`，与常量路径同一公式）。缺省 `undefined` ⇒ 走数值 `gravityModifier`。
    */
   gravityModifierCurve?: ParticleMinMax;
+  /**
+   * `gravityModifier` 的 UI Canvas 逆缩放因子（设计像素 / Unity 世界单位；本项目
+   * 默认 `30`，由解码器在重力非零时写入；缺省 `1` ⇒ 旧 config 逐位不变）。
+   *
+   * `Physics.gravity` 是 Unity **世界单位**（m/s²），而粒子局部速度/尺寸是 prefab
+   * 设计像素单位。prefab 挂在 UI Canvas 根（根 scale = 1/30）下时，1 设计像素 =
+   * 1/30 Unity 世界单位 ⇒ 重力在设计像素系里要 ×30：
+   *   世界加速度 = `−gravityModifier × 9.81 × unitScale × gravityUnitScale`。
+   * 不能改用节点自身 `localScale` 代替：节点缩放对 Hierarchy 粒子世界位移无影响
+   * （见 `gravityModifier` 注释 / `_regress/115`）；这 30 是 Canvas 层级换算。
+   * 常量路径与 `gravityModifierCurve` 曲线路径都乘该因子。
+   */
+  gravityUnitScale?: number;
   /**
    * RotationModule（rotationOverLifetime）：
    * - `a` = 标量角速度（**弧度/秒**）
