@@ -3,7 +3,8 @@
  *
  * The particle runtime needs only a handful of host-engine services:
  * the current three.js camera/scene, the design-frame rectangle (for clipping
- * and fade bands), and the current visible rectangle (for off-screen culling).
+ * and fade bands), and the current visible rectangle (host API kept for
+ * compatibility; off-screen culling was removed from the runtime on 2026-12-25).
  * The host binds these once via `bindParticleScene`; when unbound (headless
  * unit tests) the defaults reproduce the pre-existing null-camera behavior.
  */

@@ -150,6 +150,18 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    * 缺省 `undefined` ⇒ 着色器分支关闭，旧工程逐位不变。
    */
   fadeBelowDesignFrame?: number;
+  /**
+   * **可选**：Mesh 粒子（`renderMode=4`）把有限网格沿 **U 方向**继续外推指定宽度
+   * （单位 = 原 UV 网格 U 宽度；`0.5` = 多延半张网格）。缺省 `0`/未声明 ⇒ 原网格
+   * 逐位不变。
+   *
+   * 用途：`Asuna_S6` 烟雾 `particle2_2`（`FX_Model_smoke09`）的纹理是可 repeat 的
+   * 滚动噪声，但源网格在 U=1 处直接截断，画面右侧会留下一条笔直斜切边；按规则
+   * `nU×nV` UV 网格的最后一列线性外推 U>1 的列后，滚动贴图/`_mask02` 连续采样，
+   * 烟雾自然延伸到右侧画外（设计画幅内不再出现网格边）。只对规则 UV 网格生效，
+   * 非规则网格会忽略并告警；三角形绕序沿用原网格第一格的排列。
+   */
+  meshExtendU?: number;
   textureFileName: string;
   /**
    * `_mask` 槽的贴图名；**空槽 = 采样返回 (1,1,1,1)**（Unity 默认白图），
@@ -345,16 +357,10 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    * Unity `ParticleSystem.cullingMode`：
    *   0 = Automatic / 1 = PauseAndCatchup / 2 = Pause / 3 = AlwaysSimulate。
    *
-   * 2026-12-21 P2 起运行时按**当前相机视口**做离屏判定（可见矩形来自
-   * `initScene.designFrame.visibleRectAtZ(z)`；有相机时退到视锥；两者都未初始化
-   * 的无头回归/单测环境按"可见"处理，保持旧行为不变）：
-   *   · 3 AlwaysSimulate：离屏仍连续模拟；
-   *   · 2 Pause：离屏暂停、可见后从原状态继续（不补时）；
-   *   · 1 PauseAndCatchup：离屏暂停并累计时间，重新可见时补算（分成 ≤1/3s 步，
-   *     上限 `CATCHUP_MAX_SEC`，见 `ParticleAnimator.update`）；
-   *   · 0 Automatic：官方 *"For looping effects, the simulation is paused when
-   *     offscreen, and for one-shot effects, the simulation will continue playing."*
-   *     ⇒ `looping === true` 按 Pause，`looping === false` 按 AlwaysSimulate。
+   * **2026-12-25：离屏剔除已从运行时整体移除** —— 所有粒子系统始终模拟（等价于
+   * AlwaysSimulate），不再根据相机视口暂停/补算。本字段仅保留在解码层与
+   * `ParticleAnimator.getSnapshot().cullingMode` 用于兼容旧 config / 验收脚本，
+   * 不影响运行。
    */
   cullingMode?: number;
   /**
@@ -954,6 +960,25 @@ export type ParticleMeshConfig = ParticleMeshBase & {
   /** `_mask` 槽的 `m_Scale/m_Offset`（shader 用 `in_TEXCOORD0 × mask_ST`，不随漂移）；缺省恒等 */
   maskUvScale?: [number, number];
   maskUvOffset?: [number, number];
+  /**
+   * `_mask02` 第二遮罩槽（`FX_qqc/UVliudong` / `UVliudong_Blended02`，2026-12-26）。
+   *
+   * 顶点阶段的 UV 与 `_Texture` 一样带时间漂移，但漂移系数来自材质 float
+   * `_Mask_U` / `_Mask_V`（不是 `_UV_t`），再乘自身的 `_mask02_ST`：
+   *   `mask02UV = (in_TEXCOORD0 + (_Mask_U,_Mask_V) * time) * _mask02_ST.xy + _mask02_ST.zw`
+   * 片元阶段取 `.x`：
+   *   - `UVliudong_Blended02`：只乘 **alpha**（rgb 不受它影响）；
+   *   - `UVliudong`（加色）：乘在预乘后的 **rgb** 上（alpha 恒 1）。
+   * 缺省（旧工程没有该字段）⇒ 不采样，逐位不变。
+   */
+  mask02FileName?: string;
+  mask02UvScale?: [number, number];
+  mask02UvOffset?: [number, number];
+  /** `_mask02` 槽采样器 wrap（缺省回退 `uv.wrap`，与 `maskWrap` 同口径） */
+  mask02Wrap?: 'clamp' | 'repeat';
+  /** `_Mask_U` / `_Mask_V`：`_mask02` UV 随全局 `_Time.y` 的漂移速度（UV/秒） */
+  mask02DriftX?: number;
+  mask02DriftY?: number;
   /**
    * 主贴图/遮罩贴图各自的采样器 wrap（来自材质 `Texture2D.m_TextureSettings`
    * `m_WrapU/V`：0=Repeat、1=Clamp；工程侧只区分 repeat/clamp）。

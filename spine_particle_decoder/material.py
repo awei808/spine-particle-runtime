@@ -553,6 +553,27 @@ def describe_material(
         if key in textures:
             mask_tex = textures[key]
             break
+    # `_mask02` (UVliudong / UVliudong_Blended02 only): a second soft mask with
+    # its own `<slot>_ST` and time drift `_Mask_U/_Mask_V`. Missing this layer
+    # made the smoke/sheet completely opaque instead of scrolling soft patches.
+    mask02_tex = textures.get("_mask02") if _declared(shader, "_mask02") else None
+    mask02_drift_x = 0.0
+    mask02_drift_y = 0.0
+    if mask02_tex:
+        try:
+            mask02_drift_x = (
+                float(floats.get("_Mask_U", 0.0))
+                if _declared(shader, "_Mask_U")
+                else 0.0
+            )
+            mask02_drift_y = (
+                float(floats.get("_Mask_V", 0.0))
+                if _declared(shader, "_Mask_V")
+                else 0.0
+            )
+        except (TypeError, ValueError):
+            mask02_drift_x = 0.0
+            mask02_drift_y = 0.0
     raodong = _raodong_cfg(shader, floats, colors, textures, main_tex)
     uv_t = colors.get("_UV_t") or {}
     alphe = _material_alphe(shader, floats)
@@ -579,6 +600,9 @@ def describe_material(
         "main_tex": main_tex,
         "main_tex_key": main_key,
         "mask_tex": mask_tex,
+        "mask02_tex": mask02_tex,
+        "mask02_drift_x": mask02_drift_x,
+        "mask02_drift_y": mask02_drift_y,
         "textures": textures,
         "drift_x": float(uv_t.get("r", 0.0)),
         "drift_y": float(uv_t.get("g", 0.0)),

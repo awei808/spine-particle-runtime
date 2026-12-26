@@ -241,8 +241,6 @@ const NOISE_EPS = 0.01;
 /** 预热步长 / 时间上限（见 prewarm()） */
 const PREWARM_DT = 1 / 60;
 const PREWARM_MAX_SEC = 30;
-/** P2 culling PauseAndCatchup 最多补算的离屏秒数（防长时间隐藏后一次性重放） */
-const CATCHUP_MAX_SEC = 30;
 
 /**
  * `_mask` **空槽**的替身：1×1 白图。
@@ -261,6 +259,144 @@ const WHITE_1X1 = new THREE.DataTexture(
   THREE.RGBAFormat
 );
 WHITE_1X1.needsUpdate = true;
+
+/**
+ * 沿 U 延长规则 Mesh UV 网格（`ParticleMeshConfig.meshExtendU`）。
+ *
+ * 某些滚动烟雾网格（Asuna_S6 `particle2_2` / `FX_Model_smoke09`）的贴图本身可无缝
+ * repeat 滚动，但源网格在 U=1 处直接截断，在屏幕右侧留下笔直斜切边。这里按 UV 网格
+ * 的列方向线性外推 `extraU` 个原 U 宽度，并保留原网格的三角形绕序；只对规则
+ * `nU × nV` 全连接 UV 网格生效，任何不规则网格返回 null（旧行为，不猜）。
+ */
+function extendMeshU(
+  posIn: Float32Array,
+  uvIn: Float32Array,
+  idxIn: Uint16Array,
+  extraU: number
+): {
+  pos: Float32Array;
+  uv: Float32Array;
+  idx: Uint16Array;
+  uMin: number;
+  uMax: number;
+  vMin: number;
+  vMax: number;
+} | null {
+  const nv = Math.floor(Math.min(posIn.length / 2, uvIn.length / 2));
+  if (nv < 4 || idxIn.length < 3) return null;
+  const tol = 1e-4;
+  const uniq = (vals: number[]): number[] => {
+    const sorted = vals.slice().sort((a, b) => a - b);
+    const out: number[] = [];
+    for (const v of sorted) {
+      if (!out.length || Math.abs(v - out[out.length - 1]) > tol) out.push(v);
+    }
+    return out;
+  };
+  const us: number[] = [];
+  const vs: number[] = [];
+  for (let i = 0; i < nv; i++) {
+    us.push(uvIn[i * 2]);
+    vs.push(uvIn[i * 2 + 1]);
+  }
+  const uVals = uniq(us);
+  const vVals = uniq(vs);
+  const nu = uVals.length;
+  const nvd = vVals.length;
+  if (nu < 2 || nvd < 2 || nu * nvd !== nv) return null;
+  const findIdx = (arr: number[], x: number): number => {
+    for (let i = 0; i < arr.length; i++) {
+      if (Math.abs(arr[i] - x) <= tol) return i;
+    }
+    return -1;
+  };
+  const origGrid = new Int32Array(nvd * nu).fill(-1);
+  for (let i = 0; i < nv; i++) {
+    const ci = findIdx(uVals, uvIn[i * 2]);
+    const ri = findIdx(vVals, uvIn[i * 2 + 1]);
+    if (ci < 0 || ri < 0) return null;
+    const cell = ri * nu + ci;
+    if (origGrid[cell] >= 0) return null;
+    origGrid[cell] = i;
+  }
+  for (let i = 0; i < origGrid.length; i++) {
+    if (origGrid[i] < 0) return null;
+  }
+  // 从原网格第一格的两个三角形读出绕序（角标：0=左下 1=右下 2=右上 3=左上）
+  const a0 = origGrid[0];
+  const b0 = origGrid[1];
+  const c0 = origGrid[nu + 1];
+  const d0 = origGrid[nu];
+  const labelOf = new Map<number, number>([
+    [a0, 0],
+    [b0, 1],
+    [c0, 2],
+    [d0, 3],
+  ]);
+  const patterns: number[][] = [];
+  for (let t = 0; t + 2 < idxIn.length && patterns.length < 2; t += 3) {
+    const triVerts = [idxIn[t], idxIn[t + 1], idxIn[t + 2]];
+    if (triVerts.every((v) => labelOf.has(v))) {
+      patterns.push(triVerts.map((v) => labelOf.get(v)!));
+    }
+  }
+  if (patterns.length < 2) return null;
+  const extraCols = Math.min(
+    64,
+    Math.max(1, Math.round(extraU * (nu - 1)))
+  );
+  if (extraCols > 64) return null;
+  const nsU = nu + extraCols;
+  if (nsU * nvd > 65535) return null;
+  const newNv = nsU * nvd;
+  const pos = new Float32Array(newNv * 2);
+  const uv = new Float32Array(newNv * 2);
+  pos.set(posIn.subarray(0, nv * 2), 0);
+  uv.set(uvIn.subarray(0, nv * 2), 0);
+  const grid = new Int32Array(nvd * nsU).fill(-1);
+  for (let ri = 0; ri < nvd; ri++) {
+    for (let ci = 0; ci < nu; ci++) {
+      grid[ri * nsU + ci] = origGrid[ri * nu + ci];
+    }
+  }
+  const uStep = (uVals[nu - 1] - uVals[0]) / (nu - 1);
+  let nextV = nv;
+  for (let c = nu; c < nsU; c++) {
+    for (let ri = 0; ri < nvd; ri++) {
+      const iPrev = grid[ri * nsU + (c - 1)];
+      const iPrev2 = grid[ri * nsU + (c - 2)];
+      pos[nextV * 2] = 2 * pos[iPrev * 2] - pos[iPrev2 * 2];
+      pos[nextV * 2 + 1] = 2 * pos[iPrev * 2 + 1] - pos[iPrev2 * 2 + 1];
+      uv[nextV * 2] = uVals[nu - 1] + (c - (nu - 1)) * uStep;
+      uv[nextV * 2 + 1] = vVals[ri];
+      grid[ri * nsU + c] = nextV;
+      nextV++;
+    }
+  }
+  const newIdx: number[] = Array.from(idxIn);
+  for (let c = nu; c < nsU; c++) {
+    for (let ri = 0; ri < nvd - 1; ri++) {
+      const cell = [
+        grid[ri * nsU + (c - 1)],
+        grid[ri * nsU + c],
+        grid[(ri + 1) * nsU + c],
+        grid[(ri + 1) * nsU + (c - 1)],
+      ];
+      for (const pat of patterns) {
+        for (const lab of pat) newIdx.push(cell[lab]);
+      }
+    }
+  }
+  return {
+    pos,
+    uv,
+    idx: new Uint16Array(newIdx),
+    uMin: uVals[0],
+    uMax: uVals[nu - 1] + extraCols * uStep,
+    vMin: vVals[0],
+    vMax: vVals[nvd - 1],
+  };
+}
 
 /* ─────────────────────────── 确定性伪随机 ─────────────────────────── */
 
@@ -1586,7 +1722,7 @@ function applyAffine2(
   return [a * x + b * y + bx, c * x + d * y + by];
 }
 
-/* ── P2 shape helpers (BoxShell/BoxEdge thickness, Donut, culling extent) ── */
+/* ── P2 shape helpers (BoxShell/BoxEdge thickness, Donut) ── */
 
 function clamp01(v: any): number {
   const n = Number(v);
@@ -1602,152 +1738,6 @@ function shapeThickness(raw: any): [number, number, number] {
     return [clamp01(raw.x), clamp01(raw.y), clamp01(raw.z)];
   }
   return [0, 0, 0];
-}
-
-/**
- * Conservative emission-shape half extents in **screen XY world units** for
- * culling an empty/offscreen system. Mirrors each shape's sampling bounds and
- * projects local X/Y/Z through the node rotation (`nodeQuat` / `nodeRotZ`),
- * because a rotated box/cone can extend into the viewport even when its emitter
- * origin is outside (Akaset_S4 `glow01` 3D-rotated Box x=1000).
- */
-function shapeExtentWorld(
-  sh: any,
-  s: number,
-  u: number,
-  nodeQuat?: unknown,
-  nodeRotZ?: unknown
-): [number, number] {
-  if (!sh || !sh.enabled) {
-    return [0, 0];
-  }
-  const su = Math.abs(s * u);
-  const t = normShapeType(Number(sh.type) || 0);
-  const scX = Math.abs(shapeScale(sh.boxX));
-  const scY = Math.abs(shapeScale(sh.boxY));
-  const scZ = Math.abs(shapeScale(sh.boxZ));
-  let ex = 0;
-  let ey = 0;
-  let ez = 0;
-  if (t === 5 || t === 15 || t === 16 || t === 18) {
-    ex = 0.5 * scX * su;
-    ey = 0.5 * scY * su;
-  } else if (t === 12) {
-    ex = Math.abs(Number(sh.radius) || 0) * scX * su;
-  } else if (t === 17) {
-    const r =
-      Math.abs(Number(sh.radius) || 0) + Math.abs(Number(sh.donutRadius) || 0);
-    ex = r * scX * su;
-    ey = r * scY * su;
-  } else {
-    const r = Math.abs(Number(sh.radius) || 0);
-    ex = r * scX * su;
-    ey = r * scY * su;
-    if (t === 4 || t === 8) {
-      ez = Math.abs(Number(sh.length) || 0) * scZ * su;
-    }
-  }
-  ex += Math.abs(Number(sh.offsetX) || 0) * su;
-  ey += Math.abs(Number(sh.offsetY) || 0) * su;
-  const rpa = Number(sh.randomPositionAmount);
-  if (Number.isFinite(rpa) && rpa > 0) {
-    ex += rpa * scX * su;
-    ey += rpa * scY * su;
-    ez += rpa * scZ * su;
-  }
-  const sr = ((Number(sh.rotZ) || 0) * Math.PI) / 180;
-  const csr = Math.abs(Math.cos(sr));
-  const ssr = Math.abs(Math.sin(sr));
-  const ex2 = ex * csr + ey * ssr;
-  const ey2 = ex * ssr + ey * csr;
-  let axx = 1;
-  let axy = 0;
-  let ayx = 0;
-  let ayy = 1;
-  let azx = 0;
-  let azy = 0;
-  const nq = Array.isArray(nodeQuat) ? nodeQuat : null;
-  if (
-    nq &&
-    nq.length >= 4 &&
-    Number.isFinite(Number(nq[0])) &&
-    Number.isFinite(Number(nq[1])) &&
-    Number.isFinite(Number(nq[2])) &&
-    Number.isFinite(Number(nq[3]))
-  ) {
-    let qx = Number(nq[0]),
-      qy = Number(nq[1]),
-      qz = Number(nq[2]),
-      qw = Number(nq[3]);
-    const ql = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
-    if (ql > 1e-12) {
-      qx /= ql;
-      qy /= ql;
-      qz /= ql;
-      qw /= ql;
-      let v = quatRotate3(qx, qy, qz, qw, 1, 0, 0);
-      axx = v[0];
-      axy = v[1];
-      v = quatRotate3(qx, qy, qz, qw, 0, 1, 0);
-      ayx = v[0];
-      ayy = v[1];
-      v = quatRotate3(qx, qy, qz, qw, 0, 0, 1);
-      azx = v[0];
-      azy = v[1];
-    }
-  } else if (Number.isFinite(Number(nodeRotZ))) {
-    const nr = (Number(nodeRotZ) * Math.PI) / 180;
-    const c = Math.cos(nr);
-    const sn = Math.sin(nr);
-    axx = c;
-    axy = sn;
-    ayx = -sn;
-    ayy = c;
-  }
-  const extX = ex2 * Math.abs(axx) + ey2 * Math.abs(ayx) + ez * Math.abs(azx);
-  const extY = ex2 * Math.abs(axy) + ey2 * Math.abs(ayy) + ez * Math.abs(azy);
-  return [extX, extY];
-}
-
-/** Max absolute value a MinMaxCurve can take (for conservative culling bounds). */
-function curveMaxAbsValue(mm: any): number {
-  if (!mm || typeof mm !== 'object') {
-    return 0;
-  }
-  const mode = Math.floor(Number(mm.mode) || 0);
-  const a = Math.abs(Number(mm.a));
-  const b = Math.abs(Number(mm.b));
-  const aOk = Number.isFinite(a) ? a : 0;
-  const bOk = Number.isFinite(b) ? b : 0;
-  const keysMax = (keys: any): number => {
-    if (!Array.isArray(keys) || !keys.length) {
-      return 1;
-    }
-    let m = 0;
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      if (Array.isArray(k) && k.length > 1) {
-        const v = Math.abs(Number(k[1]));
-        if (Number.isFinite(v) && v > m) {
-          m = v;
-        }
-      }
-    }
-    return m;
-  };
-  switch (mode) {
-    case 0:
-      return aOk;
-    case 1:
-      return aOk * keysMax(mm.keysA);
-    case 2:
-      // TwoCurves: shared `scalar` (`a`) multiplies both sides.
-      return Math.max(aOk * keysMax(mm.keysA), aOk * keysMax(mm.keysB));
-    case 3:
-      return Math.max(aOk, bOk);
-    default:
-      return aOk;
-  }
 }
 
 /** Validate a config colour-key array `[[t,[r,g,b]],...]`; null if malformed. */
@@ -2614,6 +2604,19 @@ export class ParticleAnimator {
   private maskOffX = 0;
   private maskOffY = 0;
   /**
+   * `_mask02` 第二遮罩槽（`FX_qqc/UVliudong` / `UVliudong_Blended02`，2026-12-26）。
+   * 顶点 UV：`(baseUV + (mask02DriftX,mask02DriftY) * time) * mask02_ST.xy + mask02_ST.zw`，
+   * 与 `_mask` 一样是 `in_TEXCOORD0` 派生（不含 `_Texture` 的 CustomData/`_UV_t` 漂移）。
+   * 片元：Blended02 只乘 alpha；UVliudong（加色）乘在预乘后的 rgb 上。
+   */
+  private mask02On = false;
+  private mask02ScaleX = 1;
+  private mask02ScaleY = 1;
+  private mask02OffX = 0;
+  private mask02OffY = 0;
+  private mask02DriftX = 0;
+  private mask02DriftY = 0;
+  /**
    * `FX_qqc/raodong_add` / `Sprites/raodong_add` / `FX_qqc/raodong_alphablended`
    * 的噪声扰动层（2026-12-20；2026-12-20 扩展 alphablended）。
    *
@@ -2654,6 +2657,8 @@ export class ParticleAnimator {
   private uvTexAttr: THREE.BufferAttribute;
   /** `_mask` 的 UV（**不动** —— 与 `_Texture` 是两次独立采样） */
   private uvMaskAttr: THREE.BufferAttribute;
+  /** `_mask02` 的 UV（含 `_Mask_U/_Mask_V` 时间漂移 + `_mask02_ST`；仅材质存在该槽时创建） */
+  private uvMask02Attr: THREE.BufferAttribute | null = null;
   private alphaAttr: THREE.BufferAttribute;
   /** 逐粒子 `startColor`（RGBA，4 float/顶点；见 geometry.setAttribute('aStartCol')） */
   private startColAttr: THREE.BufferAttribute;
@@ -2738,7 +2743,10 @@ export class ParticleAnimator {
   private simWorld = false;
   /** config 是否显式声明了 system-level `simulationSpace`（决定是否覆盖旧 nested 字段） */
   private simSpaceExplicit = false;
-  /** P1：`cullingMode`（0 Automatic / 1 PauseAndCatchup / 2 Pause / 3 AlwaysSimulate） */
+  /**
+   * P1：`cullingMode` 配置值（仅用于快照/兼容旧配置）。
+   * 离屏剔除已在 2026-12-25 整体移除：所有粒子系统始终模拟，该字段不再影响运行。
+   */
   private cullingMode = 0;
   /** P2：配置提供的发射器恒速（世界单位/秒）；缺省 0 */
   private emitterVelX = 0;
@@ -2755,32 +2763,11 @@ export class ParticleAnimator {
     x: 0,
     y: 0,
   };
-  /** P3 `PauseAndCatchup` 离屏期间的发射器位移历史（上限 30s，按帧段） */
-  private cullHist: Array<{
-    dt: number;
-    dx: number;
-    dy: number;
-    x0: number;
-    y0: number;
-    x1: number;
-    y1: number;
-  }> = [];
-  private cullHistDur = 0;
-  /** 补算期间给世界空间新生粒子的历史发射器位置（相对当前最终位置的本地偏移） */
-  private catchupSpawnActive = false;
-  private catchupSpawnBaseX = 0;
-  private catchupSpawnBaseY = 0;
   /** P2：本帧发射器位移（供 rateOverDistance 在帧内路径插值） */
   private emitterMotionDx = 0;
   private emitterMotionDy = 0;
-  /** P2：离屏暂停状态 / PauseAndCatchup 累计的欠账秒数 */
-  private cullingPaused = false;
-  private catchupAcc = 0;
   /** P2：系统内粒子排序模式（0..6；0 = 开火顺序） */
   private sortMode = 0;
-  /** P2：形状包围盒半径（空系统离屏判定用，世界单位） */
-  private shapeExtX = 0;
-  private shapeExtY = 0;
   /** P1：`SizeModule.separateAxes` 的 Y 曲线（null ⇒ Y 跟随 X，旧行为） */
   private sizeSepY: ParticleMinMax | null = null;
   /** P1：`InitialModule.rotation3D` 的 X/Y/Z 曲线（Z 回退 legacy `startRotation`） */
@@ -2889,7 +2876,9 @@ export class ParticleAnimator {
     spriteTiltDeg?: number,
     raodongTexture?: THREE.Texture | null,
     trailTexture?: THREE.Texture | null,
-    trailMaskTexture?: THREE.Texture | null
+    trailMaskTexture?: THREE.Texture | null,
+    /** `_mask02`（UVliudong / UVliudong_Blended02）；空槽传 null/省略 */
+    mask02Texture?: THREE.Texture | null
   ) {
     if (!texture) {
       throw 'particle texture does not fully loaded';
@@ -2934,15 +2923,6 @@ export class ParticleAnimator {
       this.emitterVelX = Number(evRaw[0]);
       this.emitterVelY = Number(evRaw[1]);
     }
-    const ext = shapeExtentWorld(
-      meshConfig.shape,
-      Number.isFinite(meshConfig.localScale) ? meshConfig.localScale : 1,
-      Number.isFinite(meshConfig.unitScale) ? meshConfig.unitScale : 1,
-      meshConfig.nodeQuat,
-      meshConfig.nodeRotZ
-    );
-    this.shapeExtX = ext[0];
-    this.shapeExtY = ext[1];
     const simSpace: any = meshConfig.simulationSpace;
     this.simSpaceExplicit =
       simSpace === 'local' ||
@@ -3222,6 +3202,25 @@ export class ParticleAnimator {
       if (Number.isFinite(msOff[0])) this.maskOffX = msOff[0];
       if (Number.isFinite(msOff[1])) this.maskOffY = msOff[1];
     }
+    if (mask02Texture) {
+      this.mask02On = true;
+      const m2Scale = meshConfig.mask02UvScale;
+      if (Array.isArray(m2Scale) && m2Scale.length >= 2) {
+        if (Number.isFinite(m2Scale[0])) this.mask02ScaleX = m2Scale[0];
+        if (Number.isFinite(m2Scale[1])) this.mask02ScaleY = m2Scale[1];
+      }
+      const m2Off = meshConfig.mask02UvOffset;
+      if (Array.isArray(m2Off) && m2Off.length >= 2) {
+        if (Number.isFinite(m2Off[0])) this.mask02OffX = m2Off[0];
+        if (Number.isFinite(m2Off[1])) this.mask02OffY = m2Off[1];
+      }
+      if (Number.isFinite(meshConfig.mask02DriftX as number)) {
+        this.mask02DriftX = meshConfig.mask02DriftX as number;
+      }
+      if (Number.isFinite(meshConfig.mask02DriftY as number)) {
+        this.mask02DriftY = meshConfig.mask02DriftY as number;
+      }
+    }
 
     /* ── raodong 噪声扰动层（2026-12-20，Akaset_S4 glow03 / Colcher_S2 huaban）──
      * 声明了 `raodong` 的粒子开启：add 走 raodong_add 分支，normal 走
@@ -3358,6 +3357,29 @@ export class ParticleAnimator {
           this.rMeshUMax = u1m;
           this.rMeshVMin = v0m;
           this.rMeshVMax = v1m;
+          const extendU = Number(meshConfig.meshExtendU);
+          if (isFinite(extendU) && extendU > 0) {
+            const ext = extendMeshU(
+              this.rMeshPos,
+              this.rMeshUv,
+              this.rMeshIdx,
+              extendU
+            );
+            if (ext) {
+              this.rMeshPos = ext.pos;
+              this.rMeshUv = ext.uv;
+              this.rMeshIdx = ext.idx;
+              this.rMeshUMin = ext.uMin;
+              this.rMeshUMax = ext.uMax;
+              this.rMeshVMin = ext.vMin;
+              this.rMeshVMax = ext.vMax;
+            } else {
+              console.warn(
+                '[particle] meshExtendU 需要规则 UV 网格，已忽略:',
+                meshConfig.name
+              );
+            }
+          }
         }
       }
     }
@@ -3380,67 +3402,6 @@ export class ParticleAnimator {
         this.rFlipY = Math.min(1, Math.max(0, uvc.flipV as number));
       }
     }
-
-    /**
-     * 离屏剔除包围盒修正（2026-12-22）：空系统可见性还必须包含**实际渲染尺寸**
-     * （startSize / sizeModule / Mesh 顶点范围 / Stretched 长度），不能只看发射器
-     * 原点与形状范围。Akaset_S4 的 `glow02`（y=853 > 视口上缘）与 16:9 下的
-     * `yu02`（x=-1525 略出左缘）粒子本身足以覆盖屏幕，旧判定在首次发射前就把
-     * 系统冻结（looping ⇒ cullingMode 2 Pause），于是永远不发射、永久消失。
-     */
-    const cullS = Number.isFinite(meshConfig.localScale)
-      ? meshConfig.localScale
-      : 1;
-    const cullU = Number.isFinite(meshConfig.unitScale)
-      ? meshConfig.unitScale
-      : 1;
-    const cullSu = Math.abs(cullS * cullU);
-    const cullSizeK = Number.isFinite(meshConfig.sizeScale)
-      ? (meshConfig.sizeScale as number)
-      : 1;
-    const maxStartX = curveMaxAbsValue(meshConfig.startSize);
-    const maxStartY = meshConfig.size3D
-      ? curveMaxAbsValue(meshConfig.startSizeY)
-      : maxStartX;
-    let sizeMulX = 1;
-    let sizeMulY = 1;
-    const sm = meshConfig.sizeModule;
-    if (sm && sm.enabled) {
-      sizeMulX = Math.max(1, curveMaxAbsValue(sm.curve));
-      sizeMulY =
-        sm.separateAxes === true && sm.y
-          ? Math.max(1, curveMaxAbsValue(sm.y))
-          : sizeMulX;
-    }
-    const diaX = Math.abs(maxStartX * cullSu * cullSizeK * sizeMulX);
-    const diaY = Math.abs(maxStartY * cullSu * cullSizeK * sizeMulY);
-    let partHalfX = diaX * 0.5;
-    let partHalfY = diaY * 0.5;
-    if (this.rMode === 4 && this.rMeshPos) {
-      let mx = 0;
-      let my = 0;
-      const mp = this.rMeshPos;
-      for (let i = 0; i + 1 < mp.length; i += 2) {
-        const vx = Math.abs(mp[i]) * this.rMeshScale;
-        const vy = Math.abs(mp[i + 1]) * this.rMeshScale;
-        if (vx > mx) mx = vx;
-        if (vy > my) my = vy;
-      }
-      partHalfX = Math.max(partHalfX, mx * diaX + Math.abs(this.pvX) * diaX);
-      partHalfY = Math.max(partHalfY, my * diaY + Math.abs(this.pvY) * diaY);
-    } else {
-      let halfX = partHalfX + Math.abs(this.pvX) * diaX;
-      let halfY = partHalfY + Math.abs(this.pvY) * diaY;
-      if (this.rMode === 1) {
-        const len = Math.abs(this.rLenScale) * diaY * 0.5;
-        halfX = Math.max(halfX, len + Math.abs(this.pvX) * diaX);
-        halfY = Math.max(halfY, len + Math.abs(this.pvY) * diaY);
-      }
-      partHalfX = halfX;
-      partHalfY = halfY;
-    }
-    this.shapeExtX += partHalfX;
-    this.shapeExtY += partHalfY;
 
     const max = Math.max(1, Math.floor(meshConfig.maxNumParticles || 1));
 
@@ -3594,6 +3555,12 @@ export class ParticleAnimator {
       new Float32Array(vertCap * 2),
       2
     );
+    if (this.mask02On) {
+      this.uvMask02Attr = new THREE.BufferAttribute(
+        new Float32Array(vertCap * 2),
+        2
+      );
+    }
     this.alphaAttr = new THREE.BufferAttribute(new Float32Array(vertCap), 1);
     /**
      * 逐粒子的 `startColor`（RGBA，4 float/顶点）。
@@ -3612,6 +3579,9 @@ export class ParticleAnimator {
     this.geometry.setAttribute('position', this.posAttr);
     this.geometry.setAttribute('uv', this.uvTexAttr);
     this.geometry.setAttribute('aMaskUv', this.uvMaskAttr);
+    if (this.uvMask02Attr) {
+      this.geometry.setAttribute('aMask02Uv', this.uvMask02Attr);
+    }
     this.geometry.setAttribute('aAlpha', this.alphaAttr);
     this.geometry.setAttribute('aStartCol', this.startColAttr);
     if (this.raodongOn) {
@@ -3631,6 +3601,10 @@ export class ParticleAnimator {
     const maskRepeat =
       meshConfig.maskWrap !== undefined
         ? meshConfig.maskWrap === 'repeat'
+        : legacyRepeat;
+    const mask02Repeat =
+      meshConfig.mask02Wrap !== undefined
+        ? meshConfig.mask02Wrap === 'repeat'
         : legacyRepeat;
     // P1 Trail Tile / DistributePerSegment 的 u 可超出 [0,1]（弧长×材质 Tiling），
     // 必须让 S 轴循环采样，否则 clamp 后整条丝带只显示最后一列像素；旧 mode 0 不受影响。
@@ -3653,6 +3627,7 @@ export class ParticleAnimator {
     };
     applyWrap(texture, trailRepeatU || mainRepeat, mainRepeat);
     applyWrap(maskTexture, maskRepeat, maskRepeat);
+    applyWrap(mask02Texture, mask02Repeat, mask02Repeat);
     applyWrap(raodongTexture, legacyRepeat, legacyRepeat);
     if (this.trailSep) {
       for (const t of [trailTexture, trailMaskTexture]) {
@@ -3758,6 +3733,12 @@ export class ParticleAnimator {
       uMask: { value: maskTexture || WHITE_1X1 },
       /** 是否有 `_mask` 槽（仅用于片元里选"取 rgb 塑形"还是"跳过"） */
       uHasMask: { value: maskTexture ? 1 : 0 },
+      ...(this.mask02On
+        ? {
+            uMask02: { value: mask02Texture || WHITE_1X1 },
+            uHasMask02: { value: 1 },
+          }
+        : {}),
       /** = 材质 `_Alphe` */
       uAlphe: {
         value: Number.isFinite(meshConfig.alphe) ? meshConfig.alphe : 1,
@@ -3818,6 +3799,7 @@ export class ParticleAnimator {
     const vertexShader = [
       'attribute float aAlpha;',
       'attribute vec2 aMaskUv;',
+      ...(this.mask02On ? ['attribute vec2 aMask02Uv;'] : []),
       /** ★ 逐粒子 startColor（vs_COLOR0）—— 不再是 uniform，见 startColAttr 的说明 */
       'attribute vec4 aStartCol;',
       ...(this.raodongOn
@@ -3835,12 +3817,14 @@ export class ParticleAnimator {
         : []),
       'varying vec2 vTexUv;',
       'varying vec2 vMaskUv;',
+      ...(this.mask02On ? ['varying vec2 vMask02Uv;'] : []),
       'varying float vAlpha;',
       'varying vec4 vStartCol;',
       'varying vec2 vClipLocal;',
       'void main() {',
       '  vTexUv = uv;',
       '  vMaskUv = aMaskUv;',
+      ...(this.mask02On ? ['  vMask02Uv = aMask02Uv;'] : []),
       '  vAlpha = aAlpha;',
       '  vStartCol = aStartCol;',
       ...(this.raodongOn
@@ -3872,6 +3856,9 @@ export class ParticleAnimator {
       'uniform sampler2D uMap;',
       'uniform sampler2D uMask;',
       'uniform float uHasMask;',
+      ...(this.mask02On
+        ? ['uniform sampler2D uMask02;', 'uniform float uHasMask02;']
+        : []),
       'uniform float uAlphe;',
       'uniform vec4 uTint;',
       'uniform float uAdditive;',
@@ -3893,6 +3880,7 @@ export class ParticleAnimator {
         : []),
       'varying vec2 vTexUv;',
       'varying vec2 vMaskUv;',
+      ...(this.mask02On ? ['varying vec2 vMask02Uv;'] : []),
       'varying float vAlpha;',
       'varying vec4 vStartCol;',
       'varying vec2 vClipLocal;',
@@ -3953,12 +3941,32 @@ export class ParticleAnimator {
             '    c *= vStartCol.rgb * uTint.rgb;',
             '    c *= a;',
             '    c *= uAlphe;',
+            ...(this.mask02On
+              ? [
+                  // UVliudong: mask02.x 乘在预乘完成后的最终 rgb 上，alpha 恒 1。
+                  '    c *= uHasMask02 > 0.5',
+                  '      ? texture2D(uMask02, vMask02Uv).x : 1.0;',
+                ]
+              : []),
             '    gl_FragColor = vec4(c * vAlpha * fade, 1.0);',
             '  } else {',
-            // ── UVliudong_Blended：mask 的 x 塑形 + 真实 alpha ──
+            // ── UVliudong_Blended / UVliudong_Blended02：mask 的 x 塑形 + 真实 alpha ──
             '    float m = uHasMask > 0.5 ? texture2D(uMask, vMaskUv).x : 1.0;',
+            ...(this.mask02On
+              ? [
+                  // Blended02: mask02.x 只乘 alpha（rgb 保持原样），与反编译 GLSL 一致。
+                  '    float m02 = uHasMask02 > 0.5',
+                  '      ? texture2D(uMask02, vMask02Uv).x : 1.0;',
+                ]
+              : []),
             '    vec3 c = tex.rgb * m * vStartCol.rgb * uTint.rgb * uAlphe;',
-            '    float a = m * tex.a * vStartCol.a * uTint.a * uAlphe;',
+            ...(this.mask02On
+              ? [
+                  '    float a = m * m02 * tex.a * vStartCol.a * uTint.a * uAlphe;',
+                ]
+              : [
+                  '    float a = m * tex.a * vStartCol.a * uTint.a * uAlphe;',
+                ]),
             '    gl_FragColor = vec4(c, a * vAlpha * fade);',
             '  }',
           ]),
@@ -4016,6 +4024,11 @@ export class ParticleAnimator {
           uAdditive: { value: this.trailBlendAdd ? 1 : 0 },
         }
       );
+      if (this.mask02On) {
+        // `trail` 独立材质槽不消费主材质的 `_mask02`；同一 shader 里关掉采样。
+        trailUniforms.uMask02 = { value: WHITE_1X1 };
+        trailUniforms.uHasMask02 = { value: 0 };
+      }
       trailMaterial = new THREE.ShaderMaterial({
         uniforms: trailUniforms,
         vertexShader,
@@ -5729,17 +5742,6 @@ export class ParticleAnimator {
       p.y += spawnOffY;
     }
     /**
-     * P3 `PauseAndCatchup` 运动历史重放：世界空间下，补算期间出生的粒子应按
-     * **历史发射器位置**而非当前（补算结束时）发射器位置定世界坐标。这里叠加的
-     * 偏移 = 当前历史段终点相对最终发射器位置（已转回最终 mesh 本地坐标）。
-     * 局部空间粒子跟随发射器，不需要该偏移。
-     */
-    if (this.catchupSpawnActive && this.simWorld) {
-      p.x += this.catchupSpawnBaseX;
-      p.y += this.catchupSpawnBaseY;
-    }
-
-    /**
      * ── InheritVelocity·Initial（P2）──
      *
      * 官方：`Initial` = 发射器速度只在**粒子出生那一刻**加一次，之后发射器怎么动都与它无关。
@@ -7070,126 +7072,6 @@ export class ParticleAnimator {
     }
   }
 
-  private resetCullHistory(): void {
-    this.cullHist = [];
-    this.cullHistDur = 0;
-    this.catchupSpawnActive = false;
-    this.catchupSpawnBaseX = 0;
-    this.catchupSpawnBaseY = 0;
-  }
-
-  /** P2：Automatic(0) 按 Unity 官方语义：looping ⇒ Pause，one-shot ⇒ AlwaysSimulate。 */
-  private effectiveCullingMode(): number {
-    if (this.cullingMode !== 0) {
-      return this.cullingMode;
-    }
-    return this.looping ? 2 : 3;
-  }
-
-  /**
-   * P2：当前发射器系统是否在相机视口内（离屏剔除判定）。
-   * 优先 `initparticleScene.visibleRectAtZ(z)`（与适配层同一份当前可见范围）；没有时
-   * 退回 `particleScene.camera` 视锥；两者都没有（纯 ts-node 单测）⇒ 视为可见。
-   */
-  private isVisible(): boolean {
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    const includeBox = (
-      cx: number,
-      cy: number,
-      hw: number,
-      hh: number
-    ): void => {
-      if (cx - hw < minX) minX = cx - hw;
-      if (cx + hw > maxX) maxX = cx + hw;
-      if (cy - hh < minY) minY = cy - hh;
-      if (cy + hh > maxY) maxY = cy + hh;
-    };
-    const mx = this.mesh.position.x;
-    const my = this.mesh.position.y;
-    // Include the emitter shape/origin even when particles exist: a system anchored
-    // in view must keep emitting even if its current particles have flown offscreen.
-    includeBox(mx, my, this.shapeExtX, this.shapeExtY);
-    if (this.particles.length) {
-      for (let i = 0; i < this.particles.length; i++) {
-        const p = this.particles[i];
-        const hw = Math.max(
-          Math.abs(p.sizeX) * 0.5,
-          this.trailOn ? Math.abs(p.thw) : 0
-        );
-        const hh = Math.max(Math.abs(p.sizeY) * 0.5, hw);
-        includeBox(mx + p.x, my + p.y, hw, hh);
-        if (this.trailOn) {
-          for (let k = 0; k < p.trail.length; k++) {
-            const q = p.trail[k];
-            if (q) includeBox(mx + q.x, my + q.y, hw, hh);
-          }
-        }
-      }
-    }
-    if (this.trailOn && this.detachedTrails.length) {
-      for (let i = 0; i < this.detachedTrails.length; i++) {
-        const d = this.detachedTrails[i];
-        const hw = Math.abs(d.hw);
-        includeBox(mx + d.hx, my + d.hy, hw, hw);
-        for (let k = 0; k < d.trail.length; k++) {
-          const q = d.trail[k];
-          if (q) includeBox(mx + q.x, my + q.y, hw, hw);
-        }
-      }
-    }
-    if (!isFinite(minX)) {
-      // 空系统：用发射器位置 + 形状包围盒估计
-      includeBox(mx, my, this.shapeExtX, this.shapeExtY);
-    }
-    if (!isFinite(minX)) {
-      return true;
-    }
-    const z = this.mesh.position.z;
-    try {
-      const rect = particleScene.visibleRectAtZ(z);
-      if (
-        rect &&
-        isFinite(rect.left) &&
-        isFinite(rect.right) &&
-        isFinite(rect.bottom) &&
-        isFinite(rect.top) &&
-        rect.right > rect.left &&
-        rect.top > rect.bottom
-      ) {
-        return (
-          maxX >= rect.left &&
-          minX <= rect.right &&
-          maxY >= rect.bottom &&
-          minY <= rect.top
-        );
-      }
-    } catch (_e) {
-      /* fall through to camera */
-    }
-    const cam = particleScene.camera;
-    if (cam) {
-      try {
-        cam.updateMatrixWorld();
-        const worldBox = new THREE.Box3(
-          new THREE.Vector3(minX, minY, z - 1),
-          new THREE.Vector3(maxX, maxY, z + 1)
-        );
-        const proj = new THREE.Matrix4().multiplyMatrices(
-          cam.projectionMatrix,
-          cam.matrixWorldInverse
-        );
-        const frustum = new THREE.Frustum().setFromProjectionMatrix(proj);
-        return frustum.intersectsBox(worldBox);
-      } catch (_e) {
-        /* unknown viewport ⇒ visible */
-      }
-    }
-    return true;
-  }
-
   private runStepWithBudget(
     dt: number,
     motionDx: number,
@@ -7247,116 +7129,8 @@ export class ParticleAnimator {
         this.applyEmitterMotionAffine(oldMat, newMat);
       }
     }
-    // P2：离屏剔除（无 viewport 信息的无头回归按可见处理）
-    const effCull = this.effectiveCullingMode();
-    if (effCull !== 3) {
-      if (!this.isVisible()) {
-        if (effCull === 1) {
-          this.catchupAcc = Math.min(
-            CATCHUP_MAX_SEC,
-            this.catchupAcc + rawDelta
-          );
-          /**
-           * P3：记录离屏期间发射器位移历史（上限 `CATCHUP_MAX_SEC`）。
-           * 补算时按历史段重放发射器路径：世界空间新生粒子落在历史位置，
-           * `rateOverDistance` 沿历史帧内路径插值。
-           */
-          if (rawDelta > 1e-12) {
-            const dtH = Math.min(rawDelta, CATCHUP_MAX_SEC);
-            const frac = dtH / rawDelta;
-            const dxH = moveDx * frac;
-            const dyH = moveDy * frac;
-            const x1 = this.mesh.position.x;
-            const y1 = this.mesh.position.y;
-            this.cullHist.push({
-              dt: dtH,
-              dx: dxH,
-              dy: dyH,
-              x0: x1 - dxH,
-              y0: y1 - dyH,
-              x1,
-              y1,
-            });
-            this.cullHistDur += dtH;
-            while (
-              this.cullHistDur > CATCHUP_MAX_SEC + 1e-9 &&
-              this.cullHist.length > 1
-            ) {
-              const old = this.cullHist.shift()!;
-              this.cullHistDur -= old.dt;
-            }
-          }
-        } else {
-          this.catchupAcc = 0;
-          this.resetCullHistory();
-        }
-        this.cullingPaused = true;
-        return;
-      }
-      this.cullingPaused = false;
-    } else {
-      this.cullingPaused = false;
-      this.catchupAcc = 0;
-      this.resetCullHistory();
-    }
-    if (effCull === 1 && this.catchupAcc > 0) {
-      /**
-       * PauseAndCatchup：补算离屏欠账（分 ≤1/3s 步，避免单步超大 dt 破坏积分）。
-       * P3：按记录的发射器运动历史逐段重放（不再一律按当前发射器位置）；
-       * 无历史（例如上一帧仍在 Pause 模式/配置热切换）时退回零位移补算。
-       */
-      let backlog = this.catchupAcc;
-      this.catchupAcc = 0;
-      const hist = this.cullHist;
-      this.resetCullHistory();
-      const finalX = this.mesh.position.x;
-      const finalY = this.mesh.position.y;
-      const invFinalDet = newMat.a * newMat.d - newMat.b * newMat.c;
-      const invF =
-        Number.isFinite(invFinalDet) && Math.abs(invFinalDet) > 1e-12
-          ? {
-              a: newMat.d / invFinalDet,
-              b: -newMat.b / invFinalDet,
-              c: -newMat.c / invFinalDet,
-              d: newMat.a / invFinalDet,
-            }
-          : { a: 1, b: 0, c: 0, d: 1 };
-      for (let hi = 0; hi < hist.length && backlog > 1e-9; hi++) {
-        const h = hist[hi];
-        if (!(h.dt > 1e-12)) continue;
-        let segLeft = Math.min(h.dt, backlog);
-        if (segLeft <= 1e-9) break;
-        const frac = segLeft / h.dt;
-        let t0 = 0;
-        while (segLeft > 1e-9 && backlog > 1e-9) {
-          const chunk = Math.min(segLeft, 1 / 3, backlog);
-          const t1 = t0 + chunk;
-          const px0 = h.x0 + ((h.dx * frac) / segLeft) * t0;
-          const py0 = h.y0 + ((h.dy * frac) / segLeft) * t0;
-          const px1 = h.x0 + ((h.dx * frac) / segLeft) * t1;
-          const py1 = h.y0 + ((h.dy * frac) / segLeft) * t1;
-          const chunkDx = px1 - px0;
-          const chunkDy = py1 - py0;
-          // 本补算 chunk 终点相对最终发射器位置 → 转回最终 mesh 本地坐标
-          // （必须按 chunk 终点而不是整段终点：一个历史段可能被拆成多个 ≤1/3s chunk）
-          const wx = px1 - finalX;
-          const wy = py1 - finalY;
-          this.catchupSpawnBaseX = invF.a * wx + invF.b * wy;
-          this.catchupSpawnBaseY = invF.c * wx + invF.d * wy;
-          this.catchupSpawnActive = true;
-          this.runStepWithBudget(chunk, chunkDx, chunkDy);
-          this.catchupSpawnActive = false;
-          t0 = t1;
-          segLeft -= chunk;
-          backlog -= chunk;
-        }
-      }
-      while (backlog > 1e-9) {
-        const chunk = Math.min(backlog, 1 / 3);
-        this.runStepWithBudget(chunk, 0, 0);
-        backlog -= chunk;
-      }
-    }
+    // 离屏剔除已整体移除（2026-12-25）：所有粒子系统无论是否在视口内都持续模拟。
+    // 配置里的 `cullingMode` 仅保留在快照/解码层用于兼容，不再参与运行。
     this.runStepWithBudget(dt, moveDx, moveDy);
   };
 
@@ -7786,6 +7560,9 @@ export class ParticleAnimator {
     const pos = this.posAttr.array as Float32Array;
     const uvs = this.uvTexAttr.array as Float32Array;
     const muvs = this.uvMaskAttr.array as Float32Array;
+    const m02s = this.uvMask02Attr
+      ? (this.uvMask02Attr.array as Float32Array)
+      : null;
     const als = this.alphaAttr.array as Float32Array;
     /** 逐粒子 startColor（4 float/顶点）——见 startColAttr 的说明 */
     const scs = this.startColAttr.array as Float32Array;
@@ -7808,6 +7585,9 @@ export class ParticleAnimator {
     const driftY = Number.isFinite(c.uv.driftY) ? c.uv.driftY : 0;
     const driftU = driftX * this.systemTime;
     const driftV = driftY * this.systemTime;
+    // `_mask02` 自身的时间漂移（`_Mask_U/_Mask_V × _Time.y`），与 `_Texture` 的 `_UV_t` 独立
+    const m02DriftU = this.mask02DriftX * this.systemTime;
+    const m02DriftV = this.mask02DriftY * this.systemTime;
 
     /**
      * `CustomDataModule` → `in_TEXCOORD1` 的 UV 平移量（"扫光扫过去"的真身）。
@@ -8655,6 +8435,12 @@ export class ParticleAnimator {
           uvs[n * 2 + 1] = tv0 * this.texScaleY + this.texOffY;
           muvs[n * 2 + 0] = uu * this.maskScaleX + this.maskOffX;
           muvs[n * 2 + 1] = vv2 * this.maskScaleY + this.maskOffY;
+          if (m02s) {
+            m02s[n * 2 + 0] =
+              (uu + m02DriftU) * this.mask02ScaleX + this.mask02OffX;
+            m02s[n * 2 + 1] =
+              (vv2 + m02DriftV) * this.mask02ScaleY + this.mask02OffY;
+          }
           als[n] = al;
           scs[n * 4 + 0] = cr;
           scs[n * 4 + 1] = cg;
@@ -8716,6 +8502,12 @@ export class ParticleAnimator {
           // `_mask` 走 `maskUV = in_TEXCOORD0`（不含漂移），只叠自身的 `_mask_ST`
           muvs[n * 2 + 0] = uu * this.maskScaleX + this.maskOffX;
           muvs[n * 2 + 1] = vv2 * this.maskScaleY + this.maskOffY;
+          if (m02s) {
+            m02s[n * 2 + 0] =
+              (uu + m02DriftU) * this.mask02ScaleX + this.mask02OffX;
+            m02s[n * 2 + 1] =
+              (vv2 + m02DriftV) * this.mask02ScaleY + this.mask02OffY;
+          }
           als[n] = al;
           // ★ 写的是「startColor × colorBySpeed」的合成值（见上方 ColorBySpeed 段）
           scs[n * 4 + 0] = cr;
@@ -8872,6 +8664,11 @@ export class ParticleAnimator {
       this.uvMaskAttr.updateRange.offset = 0;
       this.uvMaskAttr.updateRange.count = n * 2;
       this.uvMaskAttr.needsUpdate = true;
+      if (this.uvMask02Attr) {
+        this.uvMask02Attr.updateRange.offset = 0;
+        this.uvMask02Attr.updateRange.count = n * 2;
+        this.uvMask02Attr.needsUpdate = true;
+      }
       this.alphaAttr.updateRange.offset = 0;
       this.alphaAttr.updateRange.count = n;
       this.alphaAttr.needsUpdate = true;
@@ -8927,8 +8724,9 @@ export class ParticleAnimator {
       ringBufferMode: this.ringMode,
       simulationSpace: this.simWorld ? 'world' : 'local',
       cullingMode: this.cullingMode,
-      cullingPaused: this.cullingPaused,
-      catchupSec: this.catchupAcc,
+      // 离屏剔除已移除（2026-12-25）；字段保留供探针/旧验收脚本兼容
+      cullingPaused: false,
+      catchupSec: 0,
       sortMode: this.sortMode,
       trailTextureMode: this.trailTextureMode,
       vertices: this.geometry.drawRange.count,
@@ -9034,9 +8832,6 @@ export class ParticleAnimator {
     this.groupAngle = 0;
     this.emitAcc = 0;
     this.emitDistAcc = 0;
-    this.catchupAcc = 0;
-    this.cullingPaused = false;
-    this.resetCullHistory();
     this.emitterMotionDx = 0;
     this.emitterMotionDy = 0;
     this.lastEmitterX = this.mesh.position.x;
@@ -9097,9 +8892,6 @@ export class ParticleAnimator {
     this.groupAngle = 0;
     this.emitAcc = 0;
     this.emitDistAcc = 0;
-    this.catchupAcc = 0;
-    this.cullingPaused = false;
-    this.resetCullHistory();
     this.emitterMotionDx = 0;
     this.emitterMotionDy = 0;
     this.lastEmitterX = this.mesh.position.x;

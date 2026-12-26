@@ -8,7 +8,8 @@ from spine_particle_decoder.particle import (
     _trail_material_fields,
     build_particle_model,
 )
-from spine_particle_decoder.material import _material_alphe, _is_grab_pass
+from spine_particle_decoder.material import _material_alphe, _is_grab_pass, describe_material
+from spine_particle_decoder import material as material_mod
 
 
 class ParticleTrailDecoderTest(unittest.TestCase):
@@ -132,6 +133,100 @@ class ParticleModelSmokeTest(unittest.TestCase):
         self.assertEqual(built["model"]["trail"]["lifetime"], 0.1)
         # 2s particle life * 0.1 * 60 = 12 -> clamped to 64
         self.assertEqual(built["model"]["trail"]["maxPoints"], 64)
+
+
+
+class MaterialMask02Test(unittest.TestCase):
+    """_mask02 second mask slot (UVliudong / UVliudong_Blended02, 2026-12-26)."""
+
+    def _describe(self, shader_props):
+        mat_obj = mock.Mock()
+        mat_obj.type.name = "Material"
+        mat_obj.path_id = 42
+        mat_obj.peek_name.return_value = ""
+        store = mock.Mock()
+        tt = {
+            "m_Name": "Mat",
+            "m_SavedProperties": {
+                "m_Floats": [["_Mask_U", -1.0], ["_Mask_V", 0.25], ["_Alphe", 1.0]],
+                "m_Colors": [],
+                "m_TexEnvs": [
+                    [
+                        "_Texture",
+                        {
+                            "m_Texture": {"m_PathID": 10, "m_FileID": 0},
+                            "m_Scale": {"x": 0.8, "y": 1.5},
+                            "m_Offset": {"x": 0.0, "y": 0.0},
+                        },
+                    ],
+                    [
+                        "_mask",
+                        {
+                            "m_Texture": {"m_PathID": 11, "m_FileID": 0},
+                            "m_Scale": {"x": 1.0, "y": 1.0},
+                            "m_Offset": {"x": 0.0, "y": 0.0},
+                        },
+                    ],
+                    [
+                        "_mask02",
+                        {
+                            "m_Texture": {"m_PathID": 12, "m_FileID": 0},
+                            "m_Scale": {"x": 0.5, "y": 3.0},
+                            "m_Offset": {"x": 0.25, "y": -0.5},
+                        },
+                    ],
+                ],
+            },
+            "m_Shader": {"m_PathID": 9, "m_FileID": 0},
+        }
+        shader = {
+            "name": "FX_qqc/UVliudong_Blended02",
+            "additive": False,
+            "declares_uv_t": False,
+            "properties": shader_props,
+            "props": [],
+        }
+        tex_map = {10: "FX_ZC_Noise004", 11: "FX_mask04", 12: "FX_ZC_Noise01"}
+
+        def fake_tex(_store, _rel, _env, pptr, _cands):
+            pid = int(pptr["m_PathID"])
+            return {
+                "name": tex_map[pid],
+                "bundle": "x.ab",
+                "pid": pid,
+                "wrap": "repeat" if pid != 11 else "clamp",
+            }
+
+        with mock.patch.object(
+            material_mod,
+            "resolve_pptr",
+            return_value=(mat_obj, "x.ab", object()),
+        ), mock.patch.object(material_mod, "read_typetree", return_value=tt), mock.patch.object(
+            material_mod, "_describe_shader", return_value=shader
+        ), mock.patch.object(
+            material_mod, "_describe_texture", side_effect=fake_tex
+        ):
+            return describe_material(
+                store,
+                "x.ab",
+                object(),
+                {"m_PathID": 42, "m_FileID": 0},
+                [],
+            )
+
+    def test_mask02_extracted_when_shader_declares_it(self):
+        mat = self._describe(["_Texture", "_mask", "_mask02", "_Mask_U", "_Mask_V", "_Alphe"])
+        self.assertEqual(mat["mask02_tex"]["name"], "FX_ZC_Noise01")
+        self.assertEqual(mat["mask02_tex"]["scale"], [0.5, 3.0])
+        self.assertEqual(mat["mask02_tex"]["offset"], [0.25, -0.5])
+        self.assertAlmostEqual(mat["mask02_drift_x"], -1.0)
+        self.assertAlmostEqual(mat["mask02_drift_y"], 0.25)
+
+    def test_mask02_ignored_when_shader_does_not_declare_it(self):
+        mat = self._describe(["_Texture", "_mask", "_Alphe"])
+        self.assertIsNone(mat["mask02_tex"])
+        self.assertEqual(mat["mask02_drift_x"], 0.0)
+        self.assertEqual(mat["mask02_drift_y"], 0.0)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,10 @@ on 2026-12-23 so the particle replication work can evolve and be tested independ
   - `colorOverLifetime` samples the particle normalized lifetime uniformly;
   - `widthOverTrail` curves evaluate along trail arc length;
   - curves support PingPong/Loop/Clamp wrap modes and per-key Hermite tangents.
+- 2026-12-26: `_mask02` second mask slot (`UVliudong` / `UVliudong_Blended02`, with its own
+  `_mask02_ST` and `_Mask_U/_Mask_V` drift) and optional `meshExtendU` regular-grid mesh
+  extrusion for U-repeat scrolling sheets (Asuna_S6 smoke) are supported; both are opt-in
+  (`mask02FileName` / `meshExtendU` absent leaves old configs unchanged).
 
 ## Layout
 

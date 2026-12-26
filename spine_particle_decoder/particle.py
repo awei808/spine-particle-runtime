@@ -1324,6 +1324,7 @@ def build_particle_model(
     use_material_drift = material_uv_drift_enabled(uv_drift_from_material, mat)
     main_tex = mat["main_tex"]
     mask_tex = mat.get("mask_tex")
+    mask02_tex = mat.get("mask02_tex")
     init = ps.get("InitialModule") or {}
     shape = ps.get("ShapeModule") or {}
     em = ps.get("EmissionModule") or {}
@@ -1846,6 +1847,25 @@ def build_particle_model(
         model["simulationSpace"] = "world"
     model.update(_texture_st_fields(main_tex, "texture"))
     model.update(_texture_st_fields(mask_tex, "mask"))
+    # Optional `_mask02` soft mask (UVliudong / UVliudong_Blended02, 2026-12-26).
+    # Only emitted when the material binds it, so every existing config stays
+    # byte-identical. UV = (baseUv + (mask02DriftX,mask02DriftY) * time) * ST.
+    if isinstance(mask02_tex, dict) and mask02_tex.get("name"):
+        model["mask02FileName"] = str(mask02_tex["name"]) + ".png"
+        model.update(_texture_st_fields(mask02_tex, "mask02"))
+        mask02_wrap = (
+            str(mask02_tex.get("wrap"))
+            if mask02_tex.get("wrap") in ("repeat", "clamp")
+            else None
+        )
+        if mask02_wrap is not None and mask02_wrap != uv_cfg["wrap"]:
+            model["mask02Wrap"] = mask02_wrap
+        mdx = float(mat.get("mask02_drift_x", 0.0) or 0.0)
+        mdy = float(mat.get("mask02_drift_y", 0.0) or 0.0)
+        if abs(mdx) > 1e-9:
+            model["mask02DriftX"] = round(mdx, 6)
+        if abs(mdy) > 1e-9:
+            model["mask02DriftY"] = round(mdy, 6)
     # Per-slot wrap fallback (2026-12-23): the legacy single `uv.wrap` also
     # drives mask/raodong sampling; emit overrides only when a slot's material
     # wrap differs from the legacy value so existing (single-wrap) configs stay
@@ -1921,8 +1941,12 @@ def build_particle_model(
             )
     if node_quat is not None:
         model["nodeQuat"] = node_quat
-    if render_mode == 4:
-        model["clipToDesignFrame"] = True
+    # renderMode=4 (Mesh) does NOT implicitly clip to the design frame. The old
+    # unconditional clip was added for Asuna_S9 `yun`, but it also clipped every
+    # other skin's Mesh particles (smoke / streams / fish / clouds) to a straight
+    # line at the design-frame edge. Systems that genuinely need the original
+    # game-frame clip opt in explicitly via profile
+    # `calibration.particleOverrides[<name>].clipToDesignFrame` (Asuna_S9 `yun`).
     if mat.get("tint_note"):
         _warn(warnings, f"particle {node_label}: {mat['tint_note']}")
     if mat.get("tint"):
@@ -1943,6 +1967,7 @@ def build_particle_model(
         "unit_texture_file": str(main_tex["name"]) + ".png",
         "main_texture": main_tex,
         "mask_texture": mask_tex,
+        "mask02_texture": mask02_tex,
         "raodong_texture": (mat.get("raodong") or {}).get("texture")
         if isinstance(mat.get("raodong"), dict)
         else None,
