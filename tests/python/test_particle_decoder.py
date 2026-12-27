@@ -232,45 +232,160 @@ class MaterialMask02Test(unittest.TestCase):
 
 
 class GameFramingUnitScaleTest(unittest.TestCase):
-    def test_derived_design_px_per_world_unit(self):
-        ui = {
+    def _ui(self):
+        return {
+            "canvas": {
+                "node_path": "MainUI",
+                "render_mode": 1,
+                "plane_distance": 100.0,
+            },
             "canvas_scaler": {
                 "reference_resolution": {"x": 1334.0, "y": 750.0},
             },
-            "spine_root": {"node_path": "MainUI/Outer/SoulSpineCell/SpineRoot", "local_scale": {"x": 0.1, "y": 0.1, "z": 1.0}},
-            "point_root": {"node_path": "MainUI/Outer/SoulSpineCell/Point_Root", "local_scale": {"x": 0.1, "y": 0.1, "z": 1.0}},
+            "spine_root": {
+                "node_path": "MainUI/Outer/SoulSpineCell/SpineRoot",
+                "local_scale": {"x": 0.1, "y": 0.1, "z": 1.0},
+            },
+            "point_root": {
+                "node_path": "MainUI/Outer/SoulSpineCell/Point_Root",
+                "local_scale": {"x": 0.1, "y": 0.1, "z": 1.0},
+            },
         }
-        scene = {
+
+    def _scene(self):
+        return {
             "camera": {"orthographic": True, "orthographic_size": 37.5},
             "world_canvas": {
                 "local_scale": {"x": 0.1, "y": 0.1, "z": 1.0},
                 "size_delta": {"x": 2780.0, "y": 750.0, "z": 0.0},
             },
         }
+
+    def test_derived_design_px_per_world_unit_uses_ui_camera(self):
+        ui_camera = {"available": True, "name": "UICamera", "orthographic": True, "orthographic_size": 10.0}
         warnings: list[str] = []
-        unit = derive_world_unit_scale(ui, scene, warnings)
-        self.assertEqual(unit["source"], "derived_from_scene_camera")
-        self.assertAlmostEqual(unit["world_units_per_prefab_unit"], 0.1)
-        self.assertAlmostEqual(unit["design_px_per_world_unit"], 10.0)
-        self.assertTrue(unit["self_check"]["consistent"])
-        self.assertTrue(unit["self_check"]["world_canvas_matches_camera_height"])
+        unit = derive_world_unit_scale(self._ui(), self._scene(), warnings, ui_camera=ui_camera)
+        self.assertEqual(unit["source"], "derived_from_ui_camera")
+        self.assertEqual(unit["ui_camera_source"], "apk")
+        self.assertAlmostEqual(unit["world_units_per_prefab_unit"], 2.0 * 10.0 / 750.0)
+        self.assertAlmostEqual(unit["design_px_per_world_unit"], 37.5)
+        self.assertAlmostEqual(unit["ui_design_px_per_world_unit"], 37.5)
+        # scene world path metadata (NOT the UI unit factor)
+        self.assertAlmostEqual(unit["scene_world_units_per_prefab_unit"], 0.1)
+        self.assertAlmostEqual(unit["scene_world_design_px_per_world_unit"], 10.0)
+        check = unit["self_check"]
+        self.assertTrue(check["consistent"])
+        self.assertEqual(check["ui_form_canvas_render_mode"], 1)
+        self.assertTrue(check["ui_form_canvas_render_mode_ok"])
+        self.assertEqual(check["ui_form_canvas_plane_distance"], 100.0)
+        self.assertTrue(check["ui_form_canvas_plane_distance_ok"])
+        self.assertAlmostEqual(check["canvas_scale"], 2.0 * 10.0 / 750.0)
+        self.assertEqual(check["ui_camera_source"], "apk")
+        # SpineRoot / Point_Root / Weather stay metadata-only: tampering with
+        # them must not flip `consistent`.
+        ui_bad = self._ui()
+        ui_bad["spine_root"]["local_scale"] = {"x": 0.08, "y": 0.08, "z": 1.0}
+        ui_bad["point_root"]["local_scale"] = {"x": 0.08, "y": 0.08, "z": 1.0}
+        unit_bad = derive_world_unit_scale(ui_bad, self._scene(), [], ui_camera=ui_camera)
+        self.assertTrue(unit_bad["self_check"]["consistent"])
         self.assertEqual(warnings, [])
 
-        # Without the camera the legacy 30.0 default stays in effect.
-        warnings2: list[str] = []
-        legacy = derive_world_unit_scale(ui, {"camera": None}, warnings2)
-        self.assertEqual(legacy["source"], "legacy_default")
-        self.assertIsNone(legacy["world_units_per_prefab_unit"])
-        self.assertEqual(legacy["legacy_design_px_per_world_unit"], 30.0)
+    def test_missing_or_non_orthographic_ui_camera_uses_builtin_fallback(self):
+        warnings: list[str] = []
+        missing = derive_world_unit_scale(self._ui(), self._scene(), warnings, ui_camera=None)
+        self.assertEqual(missing["source"], "builtin_fallback")
+        self.assertEqual(missing["ui_camera_source"], "builtin_fallback")
+        self.assertAlmostEqual(missing["design_px_per_world_unit"], 37.5)
+        self.assertAlmostEqual(missing["world_units_per_prefab_unit"], 2.0 * 10.0 / 750.0)
+        self.assertAlmostEqual(missing["ui_camera_orthographic_size"], 10.0)
+        self.assertTrue(any("builtin fallback" in w for w in warnings))
+        # Never the disproved legacy 30.
+        self.assertNotAlmostEqual(missing["design_px_per_world_unit"], 30.0)
 
-    def test_local_scale_uses_derived_world_unit_factor(self):
+        warnings_bad: list[str] = []
+        non_ortho = derive_world_unit_scale(
+            self._ui(),
+            self._scene(),
+            warnings_bad,
+            ui_camera={"available": True, "name": "UICamera", "orthographic": False, "orthographic_size": 10.0},
+        )
+        self.assertEqual(non_ortho["source"], "builtin_fallback")
+        self.assertAlmostEqual(non_ortho["design_px_per_world_unit"], 37.5)
+        self.assertTrue(any("not orthographic" in w for w in warnings_bad))
+
+    def test_local_scale_uses_ui_design_px_factor(self):
         raw = {"wsx": 0.95, "local_scale": [1.0, 1.0, 1.0]}
+        self.assertAlmostEqual(resolve_local_scale(raw, {"scalingMode": 1}, 37.5), 37.5)
         self.assertAlmostEqual(resolve_local_scale(raw, {"scalingMode": 1}, 10.0), 10.0)
         self.assertAlmostEqual(resolve_local_scale(raw, {"scalingMode": 1}, 30.0), 30.0)
         raw_y = {"wsx": 1.45, "local_scale": [1.45, 1.0, 1.0]}
-        self.assertAlmostEqual(resolve_local_scale(raw_y, {"scalingMode": 1}, 10.0), 14.5)
+        self.assertAlmostEqual(resolve_local_scale(raw_y, {"scalingMode": 1}, 37.5), 1.45 * 37.5)
         big = {"wsx": 59.3, "local_scale": [59.3, 59.3, 1.0]}
-        self.assertAlmostEqual(resolve_local_scale(big, {"scalingMode": 1}, 10.0), 59.3)
+        # Benten_S4 cahihonghuan: 59.3 world units (full-screen overlay), no UI-px hint rewrite.
+        self.assertAlmostEqual(resolve_local_scale(big, {"scalingMode": 1}, 37.5), 2223.75)
+        self.assertAlmostEqual(resolve_local_scale(big, {"scalingMode": 1}, 37.5, 5.0), 2223.75)
+
+    def test_local_gravity_keeps_two_constants_curve_and_ignores_own_scale(self):
+        raw = {
+            "node_name": "SubEmitter0",
+            "path": "Root/SubEmitter0",
+            "lq": (0, 0, 0, 1),
+            "wq": (0, 0, 0, 1),
+            "scale": 1.0,
+            "local_scale": [2.0, 2.0, 1.0],
+            "ps": {
+                "scalingMode": 1,
+                "lengthInSec": 1.0,
+                "InitialModule": {
+                    "maxNumParticles": 2,
+                    "startLifetime": {"minMaxState": 0, "scalar": 2.0},
+                    "startSpeed": {"minMaxState": 0, "scalar": 0.0},
+                    "startSize": {"minMaxState": 0, "scalar": 1.0},
+                    "startColor": {
+                        "minMaxState": 0,
+                        "maxColor": {"r": 1, "g": 1, "b": 1, "a": 1},
+                    },
+                    # Asuna_S6 SubEmitter0: TwoConstants [1, 3] (a=3, b=1).
+                    "gravityModifier": {
+                        "minMaxState": 3,
+                        "scalar": 3.0,
+                        "minScalar": 1.0,
+                    },
+                },
+                "EmissionModule": {
+                    "enabled": True,
+                    "rateOverTime": {"minMaxState": 0, "scalar": 10.0},
+                },
+            },
+            "renderer": {"m_RenderMode": 0},
+            "materials": [{"m_FileID": 0, "m_PathID": 1}],
+        }
+        mat = {
+            "name": "m",
+            "main_tex": {"name": "T"},
+            "mask_tex": None,
+            "additive": False,
+            "alphe": 1.0,
+            "drift_x": 0.0,
+            "drift_y": 0.0,
+            "uv_t_declared": False,
+            "tint": None,
+        }
+        with mock.patch(
+            "spine_particle_decoder.particle.describe_material", return_value=mat
+        ):
+            built = build_particle_model(
+                mock.Mock(), raw, [], extended=False, ui_canvas_inverse_scale=37.5
+            )
+        model = built["model"]
+        self.assertAlmostEqual(model["localScale"], 2.0 * 37.5)
+        # gravity is in Unity world units: own localScale (2) must NOT multiply it
+        self.assertAlmostEqual(model["gravityUnitScale"], 37.5)
+        self.assertAlmostEqual(model["gravityModifier"], 2.0)  # mean reference only
+        curve = model["gravityModifierCurve"]
+        self.assertEqual(curve["mode"], 3)
+        self.assertEqual(curve["a"], 3.0)
+        self.assertEqual(curve["b"], 1.0)
 
 
 if __name__ == "__main__":

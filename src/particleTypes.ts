@@ -418,7 +418,7 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    *   完全相同（1 s 位移 −0.250155；`Particle.velocity` 是 local 值、随 scale 反比缩放，
    *   恰好抵消）。真正的换算只有 `unitScale`（prefab 单位→引擎世界单位）：
    *   世界加速度 = `−gravityModifier × 9.81 × unitScale`；若配置带
-   *   `gravityUnitScale`（UI Canvas 逆缩放，默认 30）再乘该因子：
+   *   `gravityUnitScale`（设计 px / Unity 世界单位；UI form 真值 37.5）再乘该因子：
    *   `−gravityModifier × 9.81 × unitScale × gravityUnitScale`。
    *   旧实现多乘了 `localScale`（S6 花瓣 scale=30 ⇒ 重力强 30 倍）。
    *
@@ -443,15 +443,18 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    */
   gravityModifierCurve?: ParticleMinMax;
   /**
-   * `gravityModifier` 的 UI Canvas 逆缩放因子（设计像素 / Unity 世界单位；本项目
-   * 默认 `30`，由解码器在重力非零时写入；缺省 `1` ⇒ 旧 config 逐位不变）。
+   * `gravityModifier` 的设计 px / Unity 世界单位因子。UI form 路径真值为 `37.5`
+   * （`base.apk` `level0/UICamera` 正交 size 10 + `mainui.prefab` CanvasScaler 750：
+   * `750 / (2 × 10) = 37.5`），由解码器在重力非零时写入；旧默认 `30` 已被证伪，
+   * 仅旧 `scene.json` 缓存兼容保留。缺省 `1` ⇒ 旧 config 逐位不变。
    *
    * `Physics.gravity` 是 Unity **世界单位**（m/s²），而粒子局部速度/尺寸是 prefab
-   * 设计像素单位。prefab 挂在 UI Canvas 根（根 scale = 1/30）下时，1 设计像素 =
-   * 1/30 Unity 世界单位 ⇒ 重力在设计像素系里要 ×30：
+   * 设计像素单位。UI form 的 Canvas 根有效缩放为 1/37.5（ScreenSpaceCamera，
+   * planeDistance=100，UICamera ortho 10），即 1 设计像素 = 1/37.5 Unity 世界单位
+   * ⇒ 重力在设计像素系里要 ×37.5：
    *   世界加速度 = `−gravityModifier × 9.81 × unitScale × gravityUnitScale`。
    * 不能改用节点自身 `localScale` 代替：节点缩放对 Hierarchy 粒子世界位移无影响
-   * （见 `gravityModifier` 注释 / `_regress/115`）；这 30 是 Canvas 层级换算。
+   * （见 `gravityModifier` 注释 / `_regress/115`）；该因子是 UI form 的 Canvas 层级换算。
    * 常量路径与 `gravityModifierCurve` 曲线路径都乘该因子。
    */
   gravityUnitScale?: number;

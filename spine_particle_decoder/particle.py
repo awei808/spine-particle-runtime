@@ -1053,11 +1053,11 @@ def material_uv_drift_enabled(
     return bool(uv_drift_from_material) and bool(material and material.get("uv_t_declared"))
 
 
-# Legacy default design pixels per Unity world unit (the pre-derivation magic
-# number).  The pipeline now passes the derived factor from
-# ``gameFraming.unit_scale.design_px_per_world_unit`` (1 / worldUnitsPerPrefabUnit
-# = 10 for MainCity: 75 world units / 750 reference px), keeping 30.0 only when
-# no game source is available (old scene.json / offline CI) or a profile pins it.
+# Legacy fallback design pixels per Unity world unit.  30 has been disproved as
+# a game value (no 1/30 canvas/camera exists); the UI form truth is 37.5
+# (UICamera ortho 10 + CanvasScaler 750px).  Kept only for old scene.json /
+# direct callers that pass no derived factor; the pipeline derives 37.5 from
+# ``gameFraming.unit_scale.design_px_per_world_unit``.
 UI_CANVAS_INVERSE_SCALE_DEFAULT = 30.0
 
 
@@ -1074,12 +1074,16 @@ def resolve_local_scale(
       Benten_S4/Freesia_S6 background particles).
     * ``scalingMode = 1`` (Local): only the particle node's own Transform scale
       applies; parent Transforms — including the UI Canvas root scale — are
-      ignored.  Unity treats that own scale as world units, so the conversion
-      is ``own * design_px_per_world_unit`` (derived 10 for MainCity, legacy
-      30 when no game source is readable).
-      Guard (legacy heuristic for UI-px-authored nodes): when the node's own
-      scale exceeds ``LOCAL_SCALE_UI_PX_HINT`` (5.0, e.g. Benten_S4's 59.3)
-      the factor is NOT applied and the own scale is kept as design pixels.
+      ignored.  Unity treats that own scale as **world units**, so the
+      conversion is always ``own * design_px_per_world_unit`` (UI form truth
+      37.5, legacy fallback 30 when no game source is readable).  The own
+      scale magnitude never changes the unit: ``own > local_scale_ui_px_hint``
+      (5.0, e.g. Benten_S4 ``cahihonghuan`` own 59.3 world units = 2223.75
+      design px, a full-screen 3 s overlay) only emits a "very large particle"
+      warning in ``build_particle_model``.
+
+      ``local_scale_ui_px_hint`` is accepted for caller compatibility, but no
+      longer alters the returned scale (the old UI-px branch was wrong).
     """
     if local_scale_ui_px_hint is None:
         local_scale_ui_px_hint = LOCAL_SCALE_UI_PX_HINT
@@ -1088,23 +1092,18 @@ def resolve_local_scale(
         own_scale = raw.get("local_scale")
         if isinstance(own_scale, (list, tuple)) and own_scale:
             own = float(own_scale[0])
-            own_y = float(own_scale[1]) if len(own_scale) > 1 else own
         elif isinstance(own_scale, (int, float)):
             own = float(own_scale)
-            own_y = own
         else:
-            own = own_y = 1.0
-        if max(abs(own), abs(own_y)) > float(local_scale_ui_px_hint):
-            return 0.5 * (abs(own) + abs(own_y))
+            own = 1.0
         return own * float(ui_canvas_inverse_scale)
     return float(raw.get("wsx", 1.0))
 
 
-# Legacy UI-px heuristic threshold for scalingMode=Local nodes.  Only one
-# background particle node across all 248 skin background prefabs exceeds it
-# (Benten_S4 `cahihonghuan`, own scale 59.3); the rest are 0.86..1.5625.
-# Kept unchanged so that node does not jump 10x while the derived/legacy factor
-# is applied to the world-unit-authored nodes.
+# Warning threshold for scalingMode=Local nodes (own scale in world units).
+# Only one background particle node across all 248 skin background prefabs
+# exceeds it (Benten_S4 `cahihonghuan`, own 59.3 world units -> 2223.75 design
+# px at 37.5); the rest are 0.86..1.5625.  It no longer changes the unit.
 LOCAL_SCALE_UI_PX_HINT = 5.0
 
 # ShapeModule types the engine knows how to sample. Everything else falls back
@@ -1418,7 +1417,8 @@ def build_particle_model(
             _warn(
                 warnings,
                 f"particle {node_label}: Local scaling own scale {own:g}/{own_y:g} "
-                f"exceeds localScaleUiPxHint {local_scale_ui_px_hint:g}; treated as UI pixels",
+                f"exceeds warning threshold localScaleUiPxHint {local_scale_ui_px_hint:g} "
+                f"(still world units: localScale={local_scale:g}, expected very large particle)",
             )
     bursts = []
     for b in em.get("m_Bursts") or []:
@@ -1921,9 +1921,10 @@ def build_particle_model(
         # Design px per Unity world unit (`gravityUnitScale`): Physics.gravity
         # is in Unity world units, while particle local velocities/sizes are in
         # prefab design pixels -> gravity must be multiplied by this factor in
-        # the runtime.  Derived = 10 for MainCity (75 world units / 750 px);
-        # 30.0 is the legacy default when no game source is readable.  Omitted
-        # for zero-gravity systems (= 1 in the runtime).
+        # the runtime.  It does NOT multiply the node's own/parent localScale
+        # (Unity gravity is a world-space constant).  UI form truth = 37.5;
+        # legacy 30 only when no game source is readable.  Omitted for
+        # zero-gravity systems (= 1 in the runtime).
         gu = float(ui_canvas_inverse_scale)
         if math.isfinite(gu) and gu > 0 and abs(gu - 1.0) > 1e-9:
             model["gravityUnitScale"] = round(gu, 6)

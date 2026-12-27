@@ -37,7 +37,7 @@ spine_particle_decoder/ # Python Unity typetree -> ParticleMeshConfig decoder
   material.py           # material/shader/texture parameter extraction
   prefab_walk.py        # Unity prefab walker + transform helpers
   bundle_store.py       # bounded UnityPy bundle store (all SerializedFiles; obj/iter_objects first-wins)
-  game_framing.py       # optional game baseline reader (MainUI CanvasScaler + MainCity camera)
+  game_framing.py       # game baseline reader (base.apk level0 UICamera + mainui CanvasScaler + MainCity metadata)
   asset_refs.py         # PPtr resolution helpers
   ab_reader.py          # UnityFS / iqigam prefix helpers
   errors.py
@@ -105,11 +105,18 @@ bindParticleScene({
   runtime emitter displacement and sub-emitter positions. `unitScale` is resolved once in the
   constructor; a host that wants live projection switching without rebuilding must make that read
   dynamic.
-- The Python side (`spine_particle_decoder/game_framing.py`) derives the game baseline
-  (`world_units_per_prefab_unit = 2 * orthographic_size / reference_resolution.y`, i.e. 0.1;
-  reciprocal = 10 design px per world unit) which `particle.py`'s `resolve_local_scale` /
-  `gravityUnitScale` consume; `spine_unit.py` also parses `SkeletonDataAsset.defaultMix` for
-  `scene.spineMix` (see the host repo's design doc for details).
+- The Python side (`spine_particle_decoder/game_framing.py`) derives the **UI form** baseline
+  from `base.apk` `assets/bin/Data/data.unity3d` `level0` `UICamera` (orthographic size 10) +
+  `mainui.prefab` CanvasScaler reference height 750:
+  `design_px_per_world_unit = 750 / (2 * 10) = 37.5` / `world_units_per_prefab_unit = 0.0266667`,
+  consumed by `particle.py`'s `resolve_local_scale` (`own * 37.5`, no UI-px hint rewrite) and
+  `gravityUnitScale` (37.5, not multiplied by own/parent scale; `gravityModifierCurve` mode 3
+  TwoConstants stays per-particle random). The MainCity `Main Camera` (ortho 37.5) + `Weather`
+  path is scene-world metadata only (0.1 / 10). Missing APK uses the documented built-in
+  `UI_CAMERA_ORTHOGRAPHIC_SIZE_FALLBACK = 10.0` -> 37.5 with `builtin_fallback` provenance and a
+  warning; the legacy 30 is retained only for old `scene.json` files (disproved as a game value).
+  `spine_unit.py` also parses `SkeletonDataAsset.defaultMix` for `scene.spineMix` (see the host
+  repo's design doc for details).
 
 ## Using the Python decoder
 
