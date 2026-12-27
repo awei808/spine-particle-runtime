@@ -29,7 +29,8 @@ src/
   ParticleAnimator.ts   # Unity ParticleSystem runtime (geometry + ShaderMaterial)
   subEmitterConfig.ts   # sub-emitter validation / binding DAG resolution
   particleTypes.ts      # ParticleMeshConfig / ParticleMinMax / SubEmitter* types
-  sceneBridge.ts        # host hooks: camera, scene, design/visible frame rects
+  sceneBridge.ts        # host hooks: camera, scene, design/visible frame rects,
+                        # optional projection bridge (getProjection / getUnitScale / getLayerCompensation)
   index.ts
 spine_particle_decoder/ # Python Unity typetree -> ParticleMeshConfig decoder
   particle.py           # build_particle_model / trail / material / renderer
@@ -68,6 +69,47 @@ animator.update(deltaSeconds);
 
 Call `setSubEmitterBindings(resolveSubEmitterBindings(configs), factory)` (or
 `configureSubEmitters(configs, factory)`) for systems with `subEmitters`.
+
+### Orthographic projection bridge (2026-12-27)
+
+`bindParticleScene()` accepts optional keys in addition to the four legacy hooks:
+
+```ts
+bindParticleScene({
+  getScene: () => scene,
+  getCamera: () => camera, // PerspectiveCamera | OrthographicCamera | null
+  designFrameRectAtZ: (z) => null,
+  visibleRectAtZ: (z) => null,
+  getProjection: () => 'perspective' | 'orthographic', // omitted / any other value => 'perspective'
+  getUnitScale: () => s, // world units per design pixel; only read in orthographic
+  getLayerCompensation: (z) => k, // position anchor compensation k = |base.z| / |z|; only read in orthographic
+  getCameraAnchor: () => ({ x: camX, y: camY }), // current camera anchor; unbound / invalid => (0, 0)
+  registerLayerAnchor: (listener) => () => {}, // called on resize; returns unsubscribe if supported
+});
+```
+
+- Only an explicit `'orthographic'` from `getProjection()` **and** a finite positive
+  `getUnitScale()` activates the orthographic path; omitting the optional keys (or any other
+  value) keeps the pre-existing perspective output bit-identical.
+- `particleScene.projection` / `particleScene.unitScale` / `particleScene.layerCompensation(z)` /
+  `particleScene.cameraAnchor` / `particleScene.registerAnchorListener(listener)` expose the
+  resolved values and host subscription.
+- In orthographic mode `ParticleAnimator` resolves every prefab-unit → world-unit conversion
+  through the single constant `s` (`resolveParticleUnitScale`), takes the viewport world height
+  for `min/maxParticleSize` from `visibleRectAtZ(z)` (camera-frustum fallback) instead of the
+  non-existent `camera.fov`, and `sortingFudge` only affects sort depth. It anchor-compensates only
+  the mesh position: `p' = cam + (p - cam) * k` (`mesh.scale` stays 1; particle sizes already use
+  the constant `s`), computes clip/fade local rects relative to the compensated position, and
+  skips a second compensation for sub-emitter cloned configs (`WeakSet`). When `k !== 1` it
+  registers an anchor listener so resize shifts the mesh by `Δ = (Δcam) * (1 - k)`, preserving
+  runtime emitter displacement and sub-emitter positions. `unitScale` is resolved once in the
+  constructor; a host that wants live projection switching without rebuilding must make that read
+  dynamic.
+- The Python side (`spine_particle_decoder/game_framing.py`) derives the game baseline
+  (`world_units_per_prefab_unit = 2 * orthographic_size / reference_resolution.y`, i.e. 0.1;
+  reciprocal = 10 design px per world unit) which `particle.py`'s `resolve_local_scale` /
+  `gravityUnitScale` consume; `spine_unit.py` also parses `SkeletonDataAsset.defaultMix` for
+  `scene.spineMix` (see the host repo's design doc for details).
 
 ## Using the Python decoder
 

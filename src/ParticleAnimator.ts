@@ -1492,6 +1492,36 @@ export interface CamBasis {
  */
 const CAM_IDENTITY: CamBasis = { rx: 1, ry: 0, rz: 0, ux: 0, uy: 1, uz: 0 };
 
+/**
+ * 解析本系统生效的 `unitScale`（世界单位 / prefab 单位；2026-12-27，TODO §1.8 #5）。
+ *
+ * - **透视**（缺省 / 桥未传 `getProjection`，或返回值不是 `'orthographic'`）：
+ *   原样返回 `meshConfig.unitScale`（管线按 `s(z_mesh)` 烘焙；连非有限值也原样透传
+ *   ⇒ 逐位等于改动前行为）。
+ * - **正交**：返回投影桥常数 `s`（`initScene.getUnitScale()`，世界单位/设计像素，
+ *   与 mesh 的 z 无关）。透视下每层不同的 `s(z)` 在正交下会让同一粒子在不同 z
+ *   屏幕尺寸不同 ⇒ 必须用同一常数。桥未提供/非法（`particleScene.unitScale === null`）
+ *   ⇒ 回退 `meshConfig.unitScale`（不制造 NaN）。
+ *
+ * 3D 方向 / 旋转 / `nodeQuat` / `simulationSpace='world'` 的仿射补偿都是纯平行投影
+ * 几何（相机基向量点乘），不含任何 z 分母或 fov 因子 ⇒ 两模式共用同一份实现。
+ */
+function resolveParticleUnitScale(fallback: number): number {
+  if (particleScene.projection === 'orthographic') {
+    const s = particleScene.unitScale;
+    if (s !== null) {
+      return s;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * 子发射器克隆配置的 `position` 已经是父实例的 `mesh.position`（正交下已锚点补偿）
+ * ⇒ 构造子实例时不能再用 `cam + (raw - cam)*k` 二次变换。
+ */
+const precompensatedPositionConfigs = new WeakSet<object>();
+
 /** 取相机世界基向量（right / up）。矩阵不可用 ⇒ 返回 `CAM_IDENTITY` */
 function camBasis(): CamBasis {
   const cam = particleScene.camera;
@@ -2401,6 +2431,8 @@ export class ParticleAnimator {
    *
    * = `−gravityModifier × 9.81 × unitScale`（**不乘 localScale**：Unity 2022.3 实测
    * scale=1/30 世界位移相同，见构造函数 `gravAccY` 注释）。
+   * `unitScale` 是生效值（透视 = config 的 `s(z_mesh)`；正交 = 投影桥常数 `s`，
+   * 与同一系统的尺寸/速度换算共用同一个常数）。
    * `0` ⇒ 整套重力逻辑短路（其余 10 个系统逐位不变）。
    */
   private gravAccY = 0;
@@ -2410,7 +2442,7 @@ export class ParticleAnimator {
    * 随机系数求值，覆盖常量 `gravAccY`；缺省 null ⇒ 走既有常量路径，旧工程逐位不变。
    */
   private gravCurve: ParticleMinMax | null = null;
-  /** 曲线重力换算系数 = `−9.81 × unitScale`（不乘 localScale，与常量路径同口径） */
+  /** 曲线重力换算系数 = `−9.81 × 生效 unitScale`（不乘 localScale，与常量路径同口径） */
   private gravCurveScale = 0;
   /** `startDelayCurve`（MinMaxCurve 形态）与本次起播的有效延时（秒） */
   private startDelayCurve: ParticleMinMax | null = null;
@@ -2571,7 +2603,10 @@ export class ParticleAnimator {
   /** 屏幕尺寸钳制（**视口高的比例**）；`rMaxSize <= 0` ⇒ 关闭 */
   private rMinSize = 0;
   private rMaxSize = 0;
-  /** 视口高的世界尺寸（`2·|z|·tan(fov/2)`）；钳制用，缺省 0 = 不钳制 */
+  /**
+   * 视口高的世界尺寸（透视 `2·|z|·tan(fov/2)`；正交 `visibleRectAtZ(z).top−bottom`）；
+   * 钳制用，缺省 0 = 不钳制
+   */
   private rViewportH = 0;
   /** 逐轴镜像概率（0..1）；用出生抽签的 `p.vmix` 判定，不额外消耗 rng */
   private rFlipX = 0;
@@ -2646,6 +2681,12 @@ export class ParticleAnimator {
    * 缺省 `0` ⇒ `mesh.position.z` 保持 config 给的值（现有产物逐位不变）。
    */
   private zShift = 0;
+  /**
+   * 生效的 unitScale（世界单位 / prefab 单位）。构造函数按
+   * `resolveParticleUnitScale(meshConfig.unitScale)` 定一次：透视 = config 原值；
+   * 正交 = 投影桥常数 `s`（与 mesh z 无关）。
+   */
+  private unitScale = 1;
 
   private mesh: THREE.Mesh;
   private geometry: THREE.BufferGeometry;
@@ -2882,6 +2923,31 @@ export class ParticleAnimator {
     }
     this.cfg = meshConfig;
     this.cabinMode = cabinMode;
+    /** 唯一换算入口：透视=config 的 `s(z_mesh)`；正交=投影桥常数 `s`（见 helper） */
+    this.unitScale = resolveParticleUnitScale(meshConfig.unitScale);
+    /**
+     * 正交层锚点补偿：`p' = cam + (p-cam)*k`（x 以 camX、y 以 camY 为锚；camY 随
+     * resize 变化时经锚点监听按 `Δ=(Δcam)*(1-k)` 平移，保留运行期发射器位移）。
+     * 尺寸已由 `unitScale` 常数 s 处理、mesh.scale 保持 1 ⇒ 不二次缩放。
+     * clip/fade 的本地矩形也必须相对**锚点补偿后的** mesh 位置计算。
+     */
+    const layerZ = meshConfig?.position?.z ?? -1000;
+    const layerK = particleScene.layerCompensation(layerZ);
+    const alreadyAnchored = precompensatedPositionConfigs.has(
+      meshConfig as object
+    );
+    const cfgX = meshConfig?.position?.x ?? 0;
+    const cfgY = meshConfig?.position?.y ?? 0;
+    const anchor = particleScene.cameraAnchor;
+    let positionX: number;
+    let positionY: number;
+    if (alreadyAnchored || layerK === 1) {
+      positionX = cfgX;
+      positionY = cfgY;
+    } else {
+      positionX = anchor.x + (cfgX - anchor.x) * layerK;
+      positionY = anchor.y + (cfgY - anchor.y) * layerK;
+    }
     const add = meshConfig.blend === 'add';
     /**
      * `autoplay: false` ⇒ 开场不跑（见字段注释）。缺省 / 非 false ⇒ true。
@@ -2992,7 +3058,7 @@ export class ParticleAnimator {
         : 1;
     this.gravCurveScale =
       -9.81 *
-      (Number.isFinite(meshConfig.unitScale) ? meshConfig.unitScale : 1) *
+      (Number.isFinite(this.unitScale) ? this.unitScale : 1) *
       gravityUnitScale;
     /**
      * 节点世界四元数 → 本地三轴在屏幕上的投影。仅在 config 显式提供 `nodeQuat`
@@ -3057,7 +3123,7 @@ export class ParticleAnimator {
         ? 0
         : -gravMod *
           9.81 *
-          (Number.isFinite(meshConfig.unitScale) ? meshConfig.unitScale : 1) *
+          (Number.isFinite(this.unitScale) ? this.unitScale : 1) *
           gravityUnitScale;
 
     /* ── P2「按速度与力」的开关预计算（缺省全关 ⇒ 旧 config 逐位无影响）──
@@ -3067,7 +3133,7 @@ export class ParticleAnimator {
      */
     const s2w =
       (Number.isFinite(meshConfig.localScale) ? meshConfig.localScale : 1) *
-      (Number.isFinite(meshConfig.unitScale) ? meshConfig.unitScale : 1);
+      (Number.isFinite(this.unitScale) ? this.unitScale : 1);
     const vel = meshConfig.velocity;
     const velOn = !!(vel && vel.enabled);
     this.volZOn = velOn && !!vel!.z;
@@ -3668,8 +3734,8 @@ export class ParticleAnimator {
     const clipRect = new THREE.Vector4(0, 0, 0, 0);
     if (meshConfig.clipToDesignFrame) {
       const df = particleScene.designFrame.rectAtZ(meshConfig.position?.z ?? 0);
-      const mx = meshConfig.position?.x ?? 0;
-      const my = meshConfig.position?.y ?? 0;
+      const mx = positionX;
+      const my = positionY;
       if (df) {
         const x0 = df.left - mx;
         const x1 = df.right - mx;
@@ -3704,7 +3770,7 @@ export class ParticleAnimator {
     const fadeWidth = Number(meshConfig.fadeBelowDesignFrame);
     if (Number.isFinite(fadeWidth) && fadeWidth > 0) {
       const df = particleScene.designFrame.rectAtZ(meshConfig.position?.z ?? 0);
-      const my = meshConfig.position?.y ?? 0;
+      const my = positionY;
       if (df) {
         const y0 = df.bottom - my;
         const y1 = y0 - fadeWidth;
@@ -4070,15 +4136,50 @@ export class ParticleAnimator {
      *   缺省 `zShift = 0` ⇒ 与 P3 之前逐位一致。
      */
     this.mesh.position.set(
-      meshConfig?.position?.x ?? 0,
-      meshConfig?.position?.y ?? 0,
-      (meshConfig?.position?.z ?? -1000) + this.zShift
+      positionX,
+      positionY,
+      layerZ + this.zShift
     );
     this.lastEmitterX = this.mesh.position.x;
     this.lastEmitterY = this.mesh.position.y;
     this.lastEmitterMat = emitterMat2Of(this.mesh);
     this.mesh.frustumCulled = false;
     particleScene.scene?.add(this.mesh);
+
+    /**
+     * resize 后 camY 变化：按锚点差平移 mesh 并保留运行期位移；
+     * 同步 lastEmitter* 避免被 update 误判成发射器移动（保持粒子相对位置）；
+     * clip/fade 本地矩形按世界固定设计画幅反向平移。
+     */
+    if (layerK !== 1) {
+      let lastAnchorX = anchor.x;
+      let lastAnchorY = anchor.y;
+      particleScene.registerAnchorListener((camX, camY) => {
+        const dx = (camX - lastAnchorX) * (1 - layerK);
+        const dy = (camY - lastAnchorY) * (1 - layerK);
+        lastAnchorX = camX;
+        lastAnchorY = camY;
+        if (dx === 0 && dy === 0) {
+          return;
+        }
+        this.mesh.position.x += dx;
+        this.mesh.position.y += dy;
+        this.lastEmitterX += dx;
+        this.lastEmitterY += dy;
+        this.lastEmitterMat.x = this.mesh.position.x;
+        this.lastEmitterMat.y = this.mesh.position.y;
+        if (clipOn === 1) {
+          clipRect.x -= dx;
+          clipRect.y -= dx;
+          clipRect.z -= dy;
+          clipRect.w -= dy;
+        }
+        if (fadeBelowOn === 1) {
+          fadeBelowRange.x -= dy;
+          fadeBelowRange.y -= dy;
+        }
+      });
+    }
 
     /**
      * P3：有 `subEmitters` 的系统必须等 `index.ts` 调 `setSubEmitterBindings` 后再
@@ -4472,6 +4573,8 @@ export class ParticleAnimator {
           z: this.mesh.position.z,
         },
       });
+      // 该 position 已处于基准平面（父实例 mesh 位置），构造子实例时跳过 k 补偿
+      precompensatedPositionConfigs.add(childCfg);
       const child = this.subFactory ? this.subFactory(childCfg) : null;
       if (!child) {
         return;
@@ -4614,7 +4717,8 @@ export class ParticleAnimator {
     this.geometryDirty = true;
     const c = this.cfg;
     const r = this.rng;
-    const u = c.unitScale;
+    /** 生效的 unitScale（透视=config 的 s(z_mesh)；正交=常数 s，见 `this.unitScale`） */
+    const u = this.unitScale;
     const s = c.localScale;
     /** 尺寸人工系数（默认 1；见 ParticleMeshConfig.sizeScale 的说明）。**只乘尺寸**。
      *  用 Number.isFinite 而非 `??`：`??` 只挡 undefined/null，挡不住 NaN / Infinity
@@ -6292,7 +6396,7 @@ export class ParticleAnimator {
       const activeStartSec = activeLo - prevEmitTime;
       if (distWorld > 1e-12 && activeFrac > 0 && activeHi > activeLo) {
         const activeDistWorld = distWorld * activeFrac;
-        const uVal = c.unitScale;
+        const uVal = this.unitScale;
         const uDiv = uVal > 1e-9 ? uVal : 1;
         const activeDistU = activeDistWorld / uDiv;
         const rateD = spawnValue(roMM, r);
@@ -6345,7 +6449,8 @@ export class ParticleAnimator {
 
     // ── 4) 逐粒子推进（模块顺序与 Unity 一致）──
     // （寿命结算已在第 0 步做完 ⇒ 这里只模拟活粒子，不再有消亡分支）
-    const u = c.unitScale;
+    /** 生效的 unitScale（透视=config 的 s(z_mesh)；正交=常数 s，见 `this.unitScale`） */
+    const u = this.unitScale;
     const s = c.localScale;
     const nv = this.noiseVec;
     /**
@@ -7630,17 +7735,55 @@ export class ParticleAnimator {
       this.rAlignLocal &&
       (this.rMode === 0 || this.rMode === 3 || this.rMode === 4);
     /**
-     * `min/maxParticleSize` 换算所需的**视口高的世界尺寸** = `2·|z|·tan(fov/2)`。
-     * 每帧算一次（相机 `fov` 会随窗口比例变化，见 `initScene` 的 `onWindowResize`），
-     * 且**只在真的要钳制时**才算 —— 缺省（不声明 `maxParticleSize`）零开销。
+     * `min/maxParticleSize` 换算所需的**视口高的世界尺寸**。
+     * 每帧算一次（相机 `fov` / 窗口比例会随 resize 变化），且**只在真的要钳制时**
+     * 才算 —— 缺省（不声明 `maxParticleSize`）零开销。
+     *
+     * ★ 正交（2026-12-27，TODO §1.8 #5）：正交相机没有 `fov`，z 也不改变屏幕尺寸 ⇒
+     *   视口世界高度取 `particleScene.visibleRectAtZ(meshZ)` 的 `top − bottom`
+     *   （当前视口在该 z 平面的世界矩形；自适应与自由取景 `viewOffset` 裁剪均正确）。
+     *   桥未绑定 / 矩形非有限时退回正交相机参考视锥高度 `(top − bottom)/zoom`，
+     *   再无则退回旧透视公式（不读不存在的 `.fov`）。
+     * ★ 透视：保持改动前公式逐位不变（`2·|cam.z − mesh.z|·tan(fov/2)`）。
      */
     if (this.rMaxSize > 0) {
+      const meshZ = this.mesh.position.z;
       const cam = particleScene.camera;
-      /** 相机缺席（无头验收 / 单测）时用 Unity 的缺省 fov = 60°，而不是让视口高塌成 0 */
-      const fov = cam && isFinite(cam.fov) && cam.fov > 0 ? cam.fov : 60;
-      const tanHalf = Math.tan((fov * Math.PI) / 360);
-      const dz = Math.abs((cam ? cam.position.z : 0) - this.mesh.position.z);
-      this.rViewportH = 2 * dz * tanHalf;
+      let viewportH = 0;
+      if (particleScene.projection === 'orthographic') {
+        const vr = particleScene.visibleRectAtZ(meshZ);
+        if (vr) {
+          const h = vr.top - vr.bottom;
+          if (isFinite(h) && h > 0) {
+            viewportH = h;
+          }
+        }
+        if (!(viewportH > 0)) {
+          const oc = cam as THREE.OrthographicCamera | null;
+          if (oc && oc.isOrthographicCamera === true) {
+            const zoom = isFinite(oc.zoom) && oc.zoom > 0 ? oc.zoom : 1;
+            const h = (oc.top - oc.bottom) / zoom;
+            if (isFinite(h) && h > 0) {
+              viewportH = h;
+            }
+          }
+        }
+        if (!(viewportH > 0)) {
+          const pf = cam as THREE.PerspectiveCamera | null;
+          const fov = pf && isFinite(pf.fov) && pf.fov > 0 ? pf.fov : 60;
+          const tanHalf = Math.tan((fov * Math.PI) / 360);
+          const dz = Math.abs((cam ? cam.position.z : 0) - meshZ);
+          viewportH = 2 * dz * tanHalf;
+        }
+      } else {
+        const pf = cam as THREE.PerspectiveCamera | null;
+        /** 相机缺席（无头验收 / 单测）时用 Unity 的缺省 fov = 60°，而不是让视口高塌成 0 */
+        const fov = pf && isFinite(pf.fov) && pf.fov > 0 ? pf.fov : 60;
+        const tanHalf = Math.tan((fov * Math.PI) / 360);
+        const dz = Math.abs((cam ? cam.position.z : 0) - meshZ);
+        viewportH = 2 * dz * tanHalf;
+      }
+      this.rViewportH = viewportH;
     }
     const pos = this.posAttr.array as Float32Array;
     const uvs = this.uvTexAttr.array as Float32Array;
