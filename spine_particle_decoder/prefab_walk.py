@@ -16,7 +16,7 @@ from .errors import PipelineError
 from .asset_refs import pptr_info, read_typetree, resolve_pptr, script_name
 from .bundle_store import BundleEnv, BundleStore
 
-SKIP_PATH_KEYWORDS = ("harmonious",)
+SKIP_PATH_KEYWORDS: tuple[str, ...] = ()
 SKIP_BG_NAMES = {
     "image_up",
     "image_down",
@@ -160,6 +160,10 @@ class _WalkContext:
         *,
         from_entity: bool = False,
         normalize_root_scale: bool = False,
+        normalize_root_scale_if_inverse_of: float | None = None,
+        point_root_name: str = "Point_Root",
+        spine_scale_name: str = "Spine_Scale",
+        cv_point_name: str = "Cv_Point",
         seq: list[int] | None = None,
         after_children: Callable[[str, str, int, int | None], None] | None = None,
     ) -> None:
@@ -169,6 +173,10 @@ class _WalkContext:
         self.candidates = candidates
         self.from_entity = from_entity
         self.normalize_root_scale = normalize_root_scale
+        self.normalize_root_scale_if_inverse_of = normalize_root_scale_if_inverse_of
+        self.point_root_name = point_root_name
+        self.spine_scale_name = spine_scale_name
+        self.cv_point_name = cv_point_name
         self.images: list[dict[str, Any]] = []
         self.spines: list[dict[str, Any]] = []
         self.particles: list[dict[str, Any]] = []
@@ -214,7 +222,7 @@ class _WalkContext:
         effective_active = parent_active and active
         cur_path = f"{path}/{name}" if path else name
         low_path = cur_path.lower()
-        if any(k in low_path for k in SKIP_PATH_KEYWORDS):
+        if SKIP_PATH_KEYWORDS and any(k in low_path for k in SKIP_PATH_KEYWORDS):
             return
         rt_obj = None
         rt_kind = ""
@@ -265,7 +273,16 @@ class _WalkContext:
             f = _rect_transform_fields(rt_tt)
             lp = f["local_position"]
             ls = f["local_scale"]
-            if depth == 0 and self.normalize_root_scale:
+            normalize_root = self.normalize_root_scale
+            if not normalize_root and self.normalize_root_scale_if_inverse_of:
+                target = abs(float(self.normalize_root_scale_if_inverse_of))
+                if (
+                    target > 1e-9
+                    and abs(abs(float(ls[0])) * target - 1.0) <= 1e-3
+                    and abs(abs(float(ls[1])) * target - 1.0) <= 1e-3
+                ):
+                    normalize_root = True
+            if depth == 0 and normalize_root:
                 if any(abs(float(v) - 1.0) > 1e-6 for v in ls):
                     self.warnings.append(
                         f"root scale {tuple(round(float(v), 6) for v in ls)} normalized to 1"
@@ -416,7 +433,7 @@ class _WalkContext:
         if (
             not self.from_entity
             and depth == 1
-            and name == "Point_Root"
+            and name == self.point_root_name
             and effective_active
         ):
             self.point_root = {
@@ -436,7 +453,7 @@ class _WalkContext:
         # 背景 prefab 的 `Point_Root/Cv_Point` 是游戏对话气泡锚点（2026-12-20）：
         # 以前被 SKIP_PATH_KEYWORDS 跳过 ⇒ 未校准皮肤只能用模板默认（S9 的锚点），
         # 字幕气泡横向偏出。记录它在 prefab 根坐标系中的位置供 projector 换算。
-        if name.lower() == "cv_point" and not self.from_entity and effective_active:
+        if name.lower() == self.cv_point_name.lower() and not self.from_entity and effective_active:
             self.cv_point = {
                 "node": name,
                 "path": cur_path,
@@ -573,8 +590,8 @@ class _WalkContext:
         if (
             not self.from_entity
             and depth == 2
-            and path.endswith("Point_Root")
-            and name == "Spine_Scale"
+            and path.endswith(self.point_root_name)
+            and name == self.spine_scale_name
             and effective_active
         ):
             self.spine_scale_local = ls
@@ -994,6 +1011,10 @@ def walk_prefab_scene(
     entity_asset_path: str | None,
     candidates: list[str],
     normalize_root_scale: bool = False,
+    normalize_root_scale_if_inverse_of: float | None = None,
+    point_root_name: str = "Point_Root",
+    spine_scale_name: str = "Spine_Scale",
+    cv_point_name: str = "Cv_Point",
 ) -> dict[str, Any]:
     """Walk the background prefab and (optionally) the SoulAction entity prefab.
 
@@ -1027,6 +1048,9 @@ def walk_prefab_scene(
             return
         point_root = ctx.point_root
         if point_root is None:
+            ctx.warnings.append(
+                "entity prefab not walked: background Point_Root (depth 1, active) was not found"
+            )
             return
         entity_mounted = True
         try:
@@ -1038,7 +1062,16 @@ def walk_prefab_scene(
                 candidates,
                 from_entity=True,
                 seq=seq,
+                normalize_root_scale=normalize_root_scale,
+                normalize_root_scale_if_inverse_of=normalize_root_scale_if_inverse_of,
+                point_root_name=point_root_name,
+                spine_scale_name=spine_scale_name,
+                cv_point_name=cv_point_name,
             )
+            if ctx.spine_scale_local is None:
+                ctx.warnings.append(
+                    "Spine_Scale not found under Point_Root; using fallback scale (0.1, 0.1, 1.0)"
+                )
             spine_scale = ctx.spine_scale_local or (0.1, 0.1, 1.0)
             base_scale = (
                 point_root["wsx"] * spine_scale[0],
@@ -1053,7 +1086,7 @@ def walk_prefab_scene(
                 point_root["wq"],
                 point_root["rect_size"],
                 point_root["pivot"],
-                "Point_Root/SoulSpineCell/SpineRoot",
+                f"{point_root_name}/SoulSpineCell/SpineRoot",
                 mount_order if mount_order is not None else point_root.get("order"),
             )
             for sp in ent_ctx.spines:
@@ -1072,7 +1105,7 @@ def walk_prefab_scene(
             # prefab is parented to — requiring `active` left every such skin
             # unmounted (FX stayed at their local y of several thousand).
             for o in ent_ctx.ordered_objects:
-                if str(o.get("name") or "") == "Point_Root":
+                if str(o.get("name") or "") == point_root_name:
                     ctx.entity_point_root = {
                         "x": float(o.get("ui_x", 0.0)),
                         "y": float(o.get("ui_y", 0.0)),
@@ -1095,9 +1128,9 @@ def walk_prefab_scene(
         if entity_mounted or not entity_asset_path or ctx.point_root is None:
             return
         # If the background prefab really contains the mount node, mount there.
-        if path.endswith("Point_Root/SoulSpineCell/SpineRoot"):
+        if path.endswith(f"{point_root_name}/SoulSpineCell/SpineRoot"):
             mount_entity(node_order)
-        elif depth == 1 and name == "Point_Root":
+        elif depth == 1 and name == point_root_name:
             # Background prefabs normally do not contain SoulSpineCell/SpineRoot;
             # the game instantiates the entity prefab there at runtime (last
             # child), so append it after Point_Root's own children.
@@ -1109,6 +1142,10 @@ def walk_prefab_scene(
         bundle_env,
         candidates,
         normalize_root_scale=normalize_root_scale,
+        normalize_root_scale_if_inverse_of=normalize_root_scale_if_inverse_of,
+        point_root_name=point_root_name,
+        spine_scale_name=spine_scale_name,
+        cv_point_name=cv_point_name,
         seq=seq,
         after_children=after_children,
     )

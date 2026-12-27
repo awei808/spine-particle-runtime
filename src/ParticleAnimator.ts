@@ -2910,6 +2910,13 @@ export class ParticleAnimator {
       cullRaw <= 3
         ? cullRaw
         : 0;
+    if (this.cullingMode !== 0) {
+      console.warn(
+        '[particles] %s: cullingMode=%d 已不再生效（离屏剔除已移除，所有系统始终模拟）',
+        meshConfig.name,
+        this.cullingMode
+      );
+    }
     const evRaw = (meshConfig as any).emitterVelocity;
     if (
       Array.isArray(evRaw) &&

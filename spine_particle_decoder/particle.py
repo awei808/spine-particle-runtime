@@ -928,7 +928,7 @@ def _color_module_cfg(
     col_m: dict[str, Any],
     extended: bool,
     *,
-    respect_disabled: bool = False,
+    respect_disabled: bool = True,
 ) -> dict[str, Any]:
     grad = col_m.get("gradient") if isinstance(col_m.get("gradient"), dict) else {}
     enabled = bool(col_m.get("enabled", False))
@@ -1062,6 +1062,7 @@ def resolve_local_scale(
     raw: dict[str, Any],
     ps: dict[str, Any],
     ui_canvas_inverse_scale: float = UI_CANVAS_INVERSE_SCALE_DEFAULT,
+    local_scale_ui_px_hint: float | None = None,
 ) -> float:
     """Effective design-px scale of a ParticleSystem's local-space lengths.
 
@@ -1079,6 +1080,8 @@ def resolve_local_scale(
       e.g. Benten_S4's 37.5) the canvas factor must NOT be applied again — it
       would inflate such particles another 30x.
     """
+    if local_scale_ui_px_hint is None:
+        local_scale_ui_px_hint = LOCAL_SCALE_UI_PX_HINT
     scaling_mode = int(ps.get("scalingMode", raw.get("scaling_mode", 0)) or 0)
     if scaling_mode == 1:
         own_scale = raw.get("local_scale")
@@ -1090,7 +1093,7 @@ def resolve_local_scale(
             own_y = own
         else:
             own = own_y = 1.0
-        if max(abs(own), abs(own_y)) > LOCAL_SCALE_UI_PX_HINT:
+        if max(abs(own), abs(own_y)) > float(local_scale_ui_px_hint):
             return 0.5 * (abs(own) + abs(own_y))
         return own * float(ui_canvas_inverse_scale)
     return float(raw.get("wsx", 1.0))
@@ -1259,7 +1262,8 @@ def build_particle_model(
     emit_trail_field: bool = False,
     shape_box_fields_all: bool = False,
     ui_canvas_inverse_scale: float = UI_CANVAS_INVERSE_SCALE_DEFAULT,
-    respect_color_module_enabled: bool = False,
+    local_scale_ui_px_hint: float | None = None,
+    respect_color_module_enabled: bool = True,
     material_tint: bool = True,
     node_rotation: str = "world",
     warnings: list[str] | None = None,
@@ -1279,7 +1283,9 @@ def build_particle_model(
     if noise_curve_extended is None:
         noise_curve_extended = extended
     if uv_drift_from_material is None:
-        uv_drift_from_material = not extended
+        uv_drift_from_material = True
+    if local_scale_ui_px_hint is None:
+        local_scale_ui_px_hint = LOCAL_SCALE_UI_PX_HINT
     ps = raw.get("ps") or {}
     psr = raw.get("psr") or {}
     node_label = f"{raw.get('path') or raw.get('node_name') or 'particle'}"
@@ -1392,7 +1398,24 @@ def build_particle_model(
         else:
             start_delay_val = 0.0
     scaling_mode = int(ps.get("scalingMode", raw.get("scaling_mode", 0)) or 0)
-    local_scale = resolve_local_scale(raw, ps, ui_canvas_inverse_scale)
+    local_scale = resolve_local_scale(
+        raw, ps, ui_canvas_inverse_scale, local_scale_ui_px_hint
+    )
+    if scaling_mode == 1:
+        own_scale = raw.get("local_scale")
+        if isinstance(own_scale, (list, tuple)) and own_scale:
+            own = float(own_scale[0])
+            own_y = float(own_scale[1]) if len(own_scale) > 1 else own
+        elif isinstance(own_scale, (int, float)):
+            own = own_y = float(own_scale)
+        else:
+            own = own_y = 1.0
+        if max(abs(own), abs(own_y)) > float(local_scale_ui_px_hint):
+            _warn(
+                warnings,
+                f"particle {node_label}: Local scaling own scale {own:g}/{own_y:g} "
+                f"exceeds localScaleUiPxHint {local_scale_ui_px_hint:g}; treated as UI pixels",
+            )
     bursts = []
     for b in em.get("m_Bursts") or []:
         bursts.append(
