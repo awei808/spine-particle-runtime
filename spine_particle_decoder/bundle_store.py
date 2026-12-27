@@ -20,7 +20,23 @@ from .ab_reader import AbReadError, strip_bundle_prefix
 
 
 class BundleEnv:
-    """Wrapper over one loaded UnityPy environment."""
+    """Wrapper over one loaded UnityPy environment.
+
+    A game bundle may contain **several** ``SerializedFile`` objects (for
+    example ``01_scenes/maincity.ab`` ships ``BuildPlayer-MainCity.sharedAssets``
+    with 5 objects *before* ``BuildPlayer-MainCity`` with the actual scene).
+    ``sf`` / ``objects`` / ``name`` stay the **first** SerializedFile for
+    backward compatibility (all existing prefab walks rely on it); every
+    SerializedFile is exposed through :meth:`iter_serialized_files`, and
+    container tables are merged from all of them.
+
+    Object lookup (:meth:`obj` / :attr:`all_objects`) searches **all**
+    SerializedFiles so a container path found in a later file (via
+    :meth:`find_container` / :meth:`find_container_by_go_name`) resolves to
+    an object, not ``None``.  Path-id collisions keep the **first** file in
+    load order winning (``setdefault`` semantics, same as ``container``
+    path collisions); later files only fill pids missing from earlier ones.
+    """
 
     def __init__(self, path: Path, env: Any) -> None:
         from UnityPy.files.SerializedFile import SerializedFile
@@ -31,28 +47,81 @@ class BundleEnv:
         self.name = ""
         self.objects: dict[int, Any] = {}
         self.container: dict[str, int] = {}
+        self.sfs: list[Any] = []
+        self.sf_entries: list[dict[str, Any]] = []
         for cab, f in (getattr(env, "cabs", None) or {}).items():
-            if isinstance(f, SerializedFile):
+            if not isinstance(f, SerializedFile):
+                continue
+            sf_name = getattr(f, "name", "") or cab
+            objects = getattr(f, "objects", {}) or {}
+            self.sfs.append(f)
+            self.sf_entries.append(
+                {"name": sf_name, "cab": cab, "sf": f, "objects": objects}
+            )
+            if self.sf is None:
                 self.sf = f
-                self.name = getattr(f, "name", "") or cab
-                self.objects = getattr(f, "objects", {}) or {}
-                try:
-                    ch = f._container
-                    for cpath, info in ch.container:
-                        try:
-                            pid = int(info.asset.path_id)
-                        except Exception:
-                            pid = 0
-                        if pid:
-                            self.container.setdefault(cpath.lower(), pid)
-                except Exception:
-                    pass
-                break
+                self.name = sf_name
+                self.objects = objects
+            try:
+                ch = f._container
+                for cpath, info in ch.container:
+                    try:
+                        pid = int(info.asset.path_id)
+                    except Exception:
+                        pid = 0
+                    if pid:
+                        self.container.setdefault(cpath.lower(), pid)
+            except Exception:
+                pass
         if self.sf is None:
             raise AbReadError(f"no SerializedFile found in {path.name}")
+        # Unified pid -> object lookup across every SerializedFile (first file
+        # wins on collisions).  Single-SF bundles reuse the first file's dict
+        # directly so large bundles (art_prefabs/ui.ab) keep no extra copy.
+        if len(self.sf_entries) <= 1:
+            self.all_objects: dict[int, Any] = self.objects
+        else:
+            merged: dict[int, Any] = {}
+            for entry in self.sf_entries:
+                for raw_pid, obj in (entry.get("objects") or {}).items():
+                    try:
+                        key = int(raw_pid) if isinstance(raw_pid, str) else raw_pid
+                    except (TypeError, ValueError):
+                        key = raw_pid
+                    merged.setdefault(key, obj)
+            self.all_objects = merged
 
     def obj(self, path_id: int) -> Any:
-        return self.objects.get(int(path_id))
+        """Object for ``path_id`` across all SerializedFiles (first file wins).
+
+        Falls back to the first file's ``objects`` map so callers that mutated
+        or injected entries there (tests/fakes) keep working.
+        """
+        pid = int(path_id)
+        found = self.all_objects.get(pid)
+        if found is not None:
+            return found
+        return self.objects.get(pid)
+
+    def iter_serialized_files(self) -> list[dict[str, Any]]:
+        """All SerializedFiles in load order as ``{name,cab,sf,objects}``."""
+        return list(self.sf_entries)
+
+    def iter_objects(self) -> list[tuple[int, Any]]:
+        """All resolvable ``(pid, object)`` pairs, first SerializedFile winning."""
+        out: list[tuple[int, Any]] = []
+        seen: set[Any] = set()
+        for entry in self.sf_entries:
+            for raw_pid, obj in (entry.get("objects") or {}).items():
+                try:
+                    key = int(raw_pid) if isinstance(raw_pid, str) else raw_pid
+                except (TypeError, ValueError):
+                    key = raw_pid
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((key, obj))
+        return out
 
     def find_container(self, suffix: str) -> list[tuple[str, int]]:
         low = suffix.lower()
@@ -64,7 +133,7 @@ class BundleEnv:
         for p, pid in self.container.items():
             if not p.endswith(".prefab"):
                 continue
-            o = self.objects.get(pid)
+            o = self.obj(pid)
             if o is None:
                 continue
             try:
@@ -125,6 +194,14 @@ class BundleStore:
             "size": int(st.st_size),
             "mtime_ns": int(st.st_mtime_ns),
         }
+
+    def record_touch(self, rel: str | Path) -> None:
+        """Record a source file fingerprint without loading its bundle.
+
+        Used when a metadata cache answered a read: the extracted package must
+        still list the source bundles it depends on for staleness checks.
+        """
+        self._record_touch(self._abs(rel))
 
     def load_ephemeral(self, rel: str | Path) -> Any:
         p = self._abs(rel)

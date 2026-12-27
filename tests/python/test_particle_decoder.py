@@ -7,7 +7,9 @@ from spine_particle_decoder.particle import (
     _trail_config,
     _trail_material_fields,
     build_particle_model,
+    resolve_local_scale,
 )
+from spine_particle_decoder.game_framing import derive_world_unit_scale
 from spine_particle_decoder.material import _material_alphe, _is_grab_pass, describe_material
 from spine_particle_decoder import material as material_mod
 
@@ -227,6 +229,48 @@ class MaterialMask02Test(unittest.TestCase):
         self.assertIsNone(mat["mask02_tex"])
         self.assertEqual(mat["mask02_drift_x"], 0.0)
         self.assertEqual(mat["mask02_drift_y"], 0.0)
+
+
+class GameFramingUnitScaleTest(unittest.TestCase):
+    def test_derived_design_px_per_world_unit(self):
+        ui = {
+            "canvas_scaler": {
+                "reference_resolution": {"x": 1334.0, "y": 750.0},
+            },
+            "spine_root": {"node_path": "MainUI/Outer/SoulSpineCell/SpineRoot", "local_scale": {"x": 0.1, "y": 0.1, "z": 1.0}},
+            "point_root": {"node_path": "MainUI/Outer/SoulSpineCell/Point_Root", "local_scale": {"x": 0.1, "y": 0.1, "z": 1.0}},
+        }
+        scene = {
+            "camera": {"orthographic": True, "orthographic_size": 37.5},
+            "world_canvas": {
+                "local_scale": {"x": 0.1, "y": 0.1, "z": 1.0},
+                "size_delta": {"x": 2780.0, "y": 750.0, "z": 0.0},
+            },
+        }
+        warnings: list[str] = []
+        unit = derive_world_unit_scale(ui, scene, warnings)
+        self.assertEqual(unit["source"], "derived_from_scene_camera")
+        self.assertAlmostEqual(unit["world_units_per_prefab_unit"], 0.1)
+        self.assertAlmostEqual(unit["design_px_per_world_unit"], 10.0)
+        self.assertTrue(unit["self_check"]["consistent"])
+        self.assertTrue(unit["self_check"]["world_canvas_matches_camera_height"])
+        self.assertEqual(warnings, [])
+
+        # Without the camera the legacy 30.0 default stays in effect.
+        warnings2: list[str] = []
+        legacy = derive_world_unit_scale(ui, {"camera": None}, warnings2)
+        self.assertEqual(legacy["source"], "legacy_default")
+        self.assertIsNone(legacy["world_units_per_prefab_unit"])
+        self.assertEqual(legacy["legacy_design_px_per_world_unit"], 30.0)
+
+    def test_local_scale_uses_derived_world_unit_factor(self):
+        raw = {"wsx": 0.95, "local_scale": [1.0, 1.0, 1.0]}
+        self.assertAlmostEqual(resolve_local_scale(raw, {"scalingMode": 1}, 10.0), 10.0)
+        self.assertAlmostEqual(resolve_local_scale(raw, {"scalingMode": 1}, 30.0), 30.0)
+        raw_y = {"wsx": 1.45, "local_scale": [1.45, 1.0, 1.0]}
+        self.assertAlmostEqual(resolve_local_scale(raw_y, {"scalingMode": 1}, 10.0), 14.5)
+        big = {"wsx": 59.3, "local_scale": [59.3, 59.3, 1.0]}
+        self.assertAlmostEqual(resolve_local_scale(big, {"scalingMode": 1}, 10.0), 59.3)
 
 
 if __name__ == "__main__":

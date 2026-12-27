@@ -1053,8 +1053,11 @@ def material_uv_drift_enabled(
     return bool(uv_drift_from_material) and bool(material and material.get("uv_t_declared"))
 
 
-# Design pixels per Unity world unit for the game's UI canvas hierarchy: a
-# 750px-tall dress prefab maps to 25 world units (Canvas root scale = 1/30).
+# Legacy default design pixels per Unity world unit (the pre-derivation magic
+# number).  The pipeline now passes the derived factor from
+# ``gameFraming.unit_scale.design_px_per_world_unit`` (1 / worldUnitsPerPrefabUnit
+# = 10 for MainCity: 75 world units / 750 reference px), keeping 30.0 only when
+# no game source is available (old scene.json / offline CI) or a profile pins it.
 UI_CANVAS_INVERSE_SCALE_DEFAULT = 30.0
 
 
@@ -1067,18 +1070,16 @@ def resolve_local_scale(
     """Effective design-px scale of a ParticleSystem's local-space lengths.
 
     * ``scalingMode = 0`` (Hierarchy): startSize / shape m_Scale / speeds inherit
-      every parent below the prefab root -> use the walker's ``wsx`` (existing
-      golden skins S6/S8/S9 all use this path).
+      every parent below the prefab root -> use the walker's ``wsx`` (S9,
+      Benten_S4/Freesia_S6 background particles).
     * ``scalingMode = 1`` (Local): only the particle node's own Transform scale
       applies; parent Transforms — including the UI Canvas root scale — are
-      ignored. The Canvas maps 30 design pixels per world unit, so local-space
-      values are 30x larger in design-px terms (e.g. Colcher_S2's butterfly
-      glows/action FX: startSize 10 -> ~300 design px halo; startSize 4
-      butterfly action sprite -> ~120 design px).
-      Guard (same as the reference exporter): when the node's own scale is
-      already authored in UI pixels (``max(|sx|,|sy|) > LOCAL_SCALE_UI_PX_HINT``,
-      e.g. Benten_S4's 37.5) the canvas factor must NOT be applied again — it
-      would inflate such particles another 30x.
+      ignored.  Unity treats that own scale as world units, so the conversion
+      is ``own * design_px_per_world_unit`` (derived 10 for MainCity, legacy
+      30 when no game source is readable).
+      Guard (legacy heuristic for UI-px-authored nodes): when the node's own
+      scale exceeds ``LOCAL_SCALE_UI_PX_HINT`` (5.0, e.g. Benten_S4's 59.3)
+      the factor is NOT applied and the own scale is kept as design pixels.
     """
     if local_scale_ui_px_hint is None:
         local_scale_ui_px_hint = LOCAL_SCALE_UI_PX_HINT
@@ -1099,8 +1100,11 @@ def resolve_local_scale(
     return float(raw.get("wsx", 1.0))
 
 
-# A Local-scaled node whose own scale already exceeds this is authored in UI
-# pixels (not world units): applying the canvas factor again would explode it.
+# Legacy UI-px heuristic threshold for scalingMode=Local nodes.  Only one
+# background particle node across all 248 skin background prefabs exceeds it
+# (Benten_S4 `cahihonghuan`, own scale 59.3); the rest are 0.86..1.5625.
+# Kept unchanged so that node does not jump 10x while the derived/legacy factor
+# is applied to the world-unit-authored nodes.
 LOCAL_SCALE_UI_PX_HINT = 5.0
 
 # ShapeModule types the engine knows how to sample. Everything else falls back
@@ -1914,11 +1918,12 @@ def build_particle_model(
     if gravity_curve is not None:
         model["gravityModifierCurve"] = gravity_curve
     if abs(gravity_modifier) > 1e-9 or gravity_curve is not None:
-        # UI Canvas inverse scale (design px per Unity world unit): Physics.gravity
+        # Design px per Unity world unit (`gravityUnitScale`): Physics.gravity
         # is in Unity world units, while particle local velocities/sizes are in
         # prefab design pixels -> gravity must be multiplied by this factor in
-        # the runtime (default 30 for this game's UI Canvas hierarchy). Omitted
-        # for zero-gravity systems and legacy/canvas-less configs (= 1).
+        # the runtime.  Derived = 10 for MainCity (75 world units / 750 px);
+        # 30.0 is the legacy default when no game source is readable.  Omitted
+        # for zero-gravity systems (= 1 in the runtime).
         gu = float(ui_canvas_inverse_scale)
         if math.isfinite(gu) and gu > 0 and abs(gu - 1.0) > 1e-9:
             model["gravityUnitScale"] = round(gu, 6)

@@ -35,7 +35,8 @@ spine_particle_decoder/ # Python Unity typetree -> ParticleMeshConfig decoder
   particle.py           # build_particle_model / trail / material / renderer
   material.py           # material/shader/texture parameter extraction
   prefab_walk.py        # Unity prefab walker + transform helpers
-  bundle_store.py       # bounded UnityPy bundle store
+  bundle_store.py       # bounded UnityPy bundle store (all SerializedFiles; obj/iter_objects first-wins)
+  game_framing.py       # optional game baseline reader (MainUI CanvasScaler + MainCity camera)
   asset_refs.py         # PPtr resolution helpers
   ab_reader.py          # UnityFS / iqigam prefix helpers
   errors.py
