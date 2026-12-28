@@ -388,5 +388,102 @@ class GameFramingUnitScaleTest(unittest.TestCase):
         self.assertEqual(curve["b"], 1.0)
 
 
+class LoopingAndShapeRotationTest(unittest.TestCase):
+    """2026-12-28: looping truth for all particles + full m_Rotation x/y."""
+
+    def _raw(self, *, looping=None, shape=None):
+        ps = {
+            "scalingMode": 0,
+            "lengthInSec": 1.0,
+            "InitialModule": {
+                "maxNumParticles": 20,
+                "startLifetime": {"minMaxState": 0, "scalar": 99999.0},
+                "startSpeed": {"minMaxState": 0, "scalar": 0.0},
+                "startSize": {"minMaxState": 0, "scalar": 1.0},
+                "startColor": {
+                    "minMaxState": 0,
+                    "maxColor": {"r": 1, "g": 1, "b": 1, "a": 1},
+                },
+            },
+            "EmissionModule": {
+                "enabled": True,
+                "rateOverTime": {"minMaxState": 0, "scalar": 0.0},
+            },
+            "ShapeModule": shape
+            or {
+                "enabled": True,
+                "type": 4,
+                "angle": 20.0,
+                "radius": {"value": 242.0},
+                "length": 5.0,
+                "radiusThickness": 0.0,
+                "arc": {"value": 360.0},
+                "arcMode": 0,
+                "m_Scale": {"x": 0.5, "y": 1.0, "z": 1.0},
+                "m_Position": {"x": 0.0, "y": 0.0},
+                "m_Rotation": {"x": 90.0, "y": 0.0, "z": 0.0},
+            },
+        }
+        if looping is not None:
+            ps["looping"] = looping
+        return {
+            "node_name": "p",
+            "lq": (0, 0, 0, 1),
+            "wq": (0, 0, 0, 1),
+            "scale": 1.0,
+            "local_scale": [1.0, 1.0, 1.0],
+            "ps": ps,
+            "renderer": {"m_RenderMode": 0},
+            "materials": [{"m_FileID": 0, "m_PathID": 1}],
+        }
+
+    def _build(self, raw, **kw):
+        mat = {
+            "name": "m",
+            "main_tex": {"name": "T"},
+            "mask_tex": None,
+            "additive": False,
+            "alphe": 1.0,
+            "drift_x": 0.0,
+            "drift_y": 0.0,
+            "uv_t_declared": False,
+            "tint": None,
+        }
+        with mock.patch(
+            "spine_particle_decoder.particle.describe_material", return_value=mat
+        ):
+            return build_particle_model(mock.Mock(), raw, [], **kw)["model"]
+
+    def test_non_looping_emitted_and_looping_omitted(self):
+        self.assertIs(self._build(self._raw(looping=False))["looping"], False)
+        self.assertNotIn("looping", self._build(self._raw(looping=True)))
+        self.assertNotIn("looping", self._build(self._raw()))
+
+    def test_shape_rotation_xy_emitted_with_full_trs(self):
+        for extended in (False, True):
+            shape = self._build(self._raw(), extended=extended)["shape"]
+            self.assertEqual(shape["rotX"], 90.0)
+            self.assertNotIn("rotY", shape)
+            self.assertEqual(shape["rotZ"], 0.0)
+            self.assertEqual(shape["offsetX"], 0.0)
+            self.assertEqual(shape["offsetY"], 0.0)
+            self.assertEqual(shape["boxX"], 0.5)
+            self.assertEqual(shape["boxY"], 1.0)
+            self.assertEqual(shape["boxZ"], 1.0)
+
+    def test_shape_zero_rotation_stays_omitted(self):
+        shape_cfg = {
+            "enabled": True,
+            "type": 4,
+            "angle": 20.0,
+            "radius": {"value": 242.0},
+            "m_Scale": {"x": 0.5, "y": 1.0, "z": 1.0},
+            "m_Rotation": {"x": 0.0, "y": 0.0, "z": 0.0},
+        }
+        shape = self._build(self._raw(shape=shape_cfg), extended=True)["shape"]
+        self.assertNotIn("rotX", shape)
+        self.assertNotIn("rotY", shape)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1145,13 +1145,21 @@ def shape_box_fields(
     if extended:
         shape_pos = shape.get("m_Position") or {}
         shape_rot = shape.get("m_Rotation") or {}
-        return {
+        out = {
             "boxX": round(sx, 6),
             "boxY": round(sy, 6),
             "offsetX": round(float(shape_pos.get("x", 0.0)), 6),
             "offsetY": round(float(shape_pos.get("y", 0.0)), 6),
             "rotZ": round(float(shape_rot.get("z", 0.0)), 6),
         }
+        rx = round(float(shape_rot.get("x", 0.0) or 0.0), 6)
+        ry = round(float(shape_rot.get("y", 0.0) or 0.0), 6)
+        if shape.get("enabled", False):
+            if abs(rx) > 1e-9:
+                out["rotX"] = rx
+            if abs(ry) > 1e-9:
+                out["rotY"] = ry
+        return out
     shape_type = int(shape.get("type", 0) or 0)
     if has_scale and (
         shape_type in (5, 8)
@@ -1159,7 +1167,18 @@ def shape_box_fields(
         or abs(sx - 1.0) > 1e-6
         or abs(sy - 1.0) > 1e-6
     ):
-        return {"boxX": sx, "boxY": sy}
+        out = {"boxX": sx, "boxY": sy}
+        shape_rot = shape.get("m_Rotation") or {}
+        rx = round(float(shape_rot.get("x", 0.0) or 0.0), 6)
+        ry = round(float(shape_rot.get("y", 0.0) or 0.0), 6)
+        if shape.get("enabled", False):
+            if abs(rx) > 1e-9:
+                out["rotX"] = rx
+            if abs(ry) > 1e-9:
+                out["rotY"] = ry
+            if abs(rx) > 1e-9 or abs(ry) > 1e-9:
+                out["rotZ"] = round(float(shape_rot.get("z", 0.0) or 0.0), 6)
+        return out
     return {}
 
 
@@ -1506,6 +1525,35 @@ def build_particle_model(
             shape_cfg["offsetX"] = round(float(shape_pos.get("x", 0.0)), 6)
             shape_cfg["offsetY"] = round(float(shape_pos.get("y", 0.0)), 6)
             shape_cfg["rotZ"] = round(float(shape_rot.get("z", 0.0)), 6)
+    # ShapeModule.m_Rotation is a full 3D Euler rotation (Unity TRS).  Emit
+    # rotX/rotY only when non-zero so calibrated configs without a tilted
+    # emitter shape stay byte-identical; when a 3D rotation is present make
+    # sure the rest of the TRS block exists even on the legacy schema.
+    if shape.get("enabled", False):
+        shape_rot_3d = shape.get("m_Rotation") or {}
+        srx = round(float(shape_rot_3d.get("x", 0.0) or 0.0), 6)
+        sry = round(float(shape_rot_3d.get("y", 0.0) or 0.0), 6)
+        if abs(srx) > 1e-9:
+            shape_cfg["rotX"] = srx
+        if abs(sry) > 1e-9:
+            shape_cfg["rotY"] = sry
+        if "rotX" in shape_cfg or "rotY" in shape_cfg:
+            if "rotZ" not in shape_cfg:
+                shape_cfg["rotZ"] = round(
+                    float(shape_rot_3d.get("z", 0.0) or 0.0), 6
+                )
+            if "offsetX" not in shape_cfg:
+                shape_pos_3d = shape.get("m_Position") or {}
+                shape_cfg["offsetX"] = round(
+                    float(shape_pos_3d.get("x", 0.0) or 0.0), 6
+                )
+                shape_cfg["offsetY"] = round(
+                    float(shape_pos_3d.get("y", 0.0) or 0.0), 6
+                )
+            if "boxZ" not in shape_cfg:
+                shape_cfg["boxZ"] = float(
+                    (shape.get("m_Scale") or {}).get("z", 1.0)
+                )
     if shape.get("enabled", False):
         rda = float(shape.get("randomDirectionAmount", 0.0) or 0.0)
         if abs(rda) > 1e-9:
@@ -1977,6 +2025,12 @@ def build_particle_model(
                 f"action particle {node_label}: prefab loops; emitted as one-shot "
                 f"(the engine has no auto-stop for looping action FX)",
             )
+    elif not bool(ps.get("looping", True)):
+        # Unity MainModule.looping truth for every particle system, not only
+        # action FX.  The runtime defaults to looping=true when the key is
+        # absent, so only non-looping systems need the explicit override
+        # (emitting true would churn every calibrated config/golden).
+        model["looping"] = False
     if node_quat is not None:
         model["nodeQuat"] = node_quat
     # renderMode=4 (Mesh) does NOT implicitly clip to the design frame. The old
