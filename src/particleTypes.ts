@@ -329,9 +329,11 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    *   · 只挡**发射**：emit 窗口 = `[startDelay, startDelay + cycleSec)`，只走第 0 个周期；
    *     窗口内已发射的粒子仍按各自寿命正常演化、淡出。
    *   · `restart()` 会把周期计数与 `stopped` 一起复位 ⇒ 每次触发都完整重放一遍。
-   *   · **缺省 true** ⇒ 既有 22 层逐位不变（本项目背景层里 `hua01`/`hua02` 数据上也是
-   *     `looping=false`，但既有观感是按"每 20 s 一轮"验收的，故**本次不给它们下发该字段**，
-   *     保持零回归；如需严格逐值复刻可后续单独开）。
+   *   · **缺省 true** ⇒ 旧 config 逐位不变。解码器按 prefab 真值对**所有**粒子输出
+   *     `looping=false`（2026-12-28 起，不再只限动作特效）；`looping=true` 仍省略以保
+   *     config 形状/黄金配置零回归。S6 背景 `hua01`/`hua02` 数据上也是 `looping=false`，
+   *     但既有观感是按"每 20 s 一轮"验收的，由 Freesia_S6 的 profile override
+   *     `looping: null` 移除该字段保留旧行为（不是引擎硬编码皮肤名）。
    */
   looping?: boolean;
   /**
@@ -1172,8 +1174,9 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      * **`m_Scale` 各轴缩放（2026-10-16 起对全部形状生效）**：官方 tooltip
      * "Scale the emission shape" ⇒ 采样点被逐轴放大（`docs/design/RESEARCH…` §4.2）。
      * 施加顺序严格按 Unity 的 `TRS`（`ShapeModuleUI.OnShapeToolGUI`）：
-     * **先各轴缩放 → 再绕 Z 旋转 → 最后加平移**（旧写法把节点旋角折进方位角，
-     * 等价于"缩放最外层"，仅在等比时与 `TRS` 同意）。
+     * **先各轴缩放 → 再 3D 旋转（`Rx·Ry·Rz`，`rotX/rotY/rotZ`）→ 最后加平移**
+     * （旧写法把节点旋角折进方位角，等价于"缩放最外层"，仅在等比时与 `TRS` 同意；
+     * `rotX=rotY=0` 时逐位退化为旧的绕 Z 旋转，既有 config 零回归）。
      * ⚠ 缺省 / 非有限 ⇒ 1；**显式 0 保留压扁语义**（Unity 实测：S9 `niao` 的
      * `m_Scale=(1,0,1)` 把本地 Y 压成 0；旧实现把 0 当 1）。
      *
@@ -1207,6 +1210,16 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      * ★ 2026-10-16 起对**全部**形状生效（此前只有 Box 消费它）。
      */
     rotZ?: number;
+    /**
+     * `m_Rotation.x` / `m_Rotation.y`（度，可选；缺省 0 = 旧行为）：形状自身的完整
+     * 3D 欧拉旋角。Unity `Quaternion.Euler(x,y,z)` 按矩阵 `Rx·Ry·Rz` 施加在缩放后
+     * 的本地采样点 / 发射方向（Cone 轴向等）上，再经节点旋角（`nodeQuat` 或
+     * `nodeRotZ`）投影。Aurora_S5 `yinpu_q` 的 Cone 底面因此从 XY 平面转到 XZ
+     * 平面（屏幕投影成线段），锥轴本地 +Z → 本地 −Y。缺省 / 0 时运行时逐位走
+     * 旧的 `rotZ + nodeRotZ` 2D 路径，既有配置不变。
+     */
+    rotX?: number;
+    rotY?: number;
     /**
      * Unity `ShapeModule.radiusThickness`：发射粒子的体积比例。
      *   **0 = 只从外表面**发射、**1 = 从整个体积**发射。

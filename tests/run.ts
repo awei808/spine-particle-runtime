@@ -119,6 +119,9 @@ function trailCfg(trailOver: any = {}, over: any = {}, lifetime = 10): any {
         velocity: { enabled: true, x: K(10), y: K(0), speedModifier: 1 },
         emission: { rateOverTime: K(0), bursts: [{ time: 0, count: K(1) }] },
         trail,
+        // These tests measure ribbon vertices only: RenderMode=None(5) is the
+        // Unity mode that hides the default particle quad while keeping trails.
+        renderer: { renderMode: 5, alignment: 2, pivot: [0, 0, 0] },
       },
       over
     )
@@ -169,11 +172,7 @@ const bounds = (g: any): any => {
   const b = bounds(geom(a));
   chk(
     'trail lifetime = plife*trail.lifetime (1.2s) => ~73 pts / 12 units',
-    pts >= 70 &&
-      pts <= 78 &&
-      b.minX > 2.7 &&
-      b.minX < 3.3 &&
-      b.maxX > 14.7,
+    pts >= 70 && pts <= 78 && b.minX > 2.7 && b.minX < 3.3 && b.maxX > 14.7,
     `pts=${pts} b=${JSON.stringify(b)}`
   );
 }
@@ -373,9 +372,9 @@ const bounds = (g: any): any => {
       Math.abs(childMeshX - pa.particles[0].x) < 1e-6 &&
       worldXs.length >= 5 &&
       spread > 5,
-    `childMeshX=${childMeshX.toFixed(
+    `childMeshX=${childMeshX.toFixed(2)} p=${pa.particles[0].x.toFixed(
       2
-    )} p=${pa.particles[0].x.toFixed(2)} spread=${spread.toFixed(2)}`
+    )} spread=${spread.toFixed(2)}`
   );
 }
 // 6. scene bridge

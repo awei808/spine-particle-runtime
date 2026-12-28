@@ -3692,33 +3692,62 @@ export class ParticleAnimator {
     // 必须让 S 轴循环采样，否则 clamp 后整条丝带只显示最后一列像素；旧 mode 0 不受影响。
     const trailRepeatU =
       this.trailOn && this.trailTextureMode >= 1 && this.trailTextureMode <= 4;
+    /**
+     * Particle textures keep Unity mipmaps: source Texture2D assets carry a full
+     * mip chain (m_MipCount > 0) and Unity samples them with Bilinear filtering.
+     * Forcing `generateMipmaps=false` + LinearFilter made minified particle
+     * sheets alias badly (Juewa_S4/Mist_S4 `xingkong` salt-and-pepper noise,
+     * Aurora_S5 trail ribbon moire). Bilinear + mipmaps in three.js is
+     * `minFilter = LinearMipmapNearestFilter` / `magFilter = LinearFilter`.
+     * WebGL2 (Chromium/CEF) supports mipmaps for NPOT textures as well; three
+     * r149 falls back to a resampled POT image on WebGL1.
+     *
+     * Marking `needsUpdate` only when a property changes keeps the first upload
+     * (TextureLoader already set needsUpdate) and avoids re-uploading shared
+     * textures needlessly.
+     */
     const applyWrap = (
       t: THREE.Texture | null | undefined,
       repeatS: boolean,
       repeatT: boolean
     ) => {
       if (!t) return;
-      t.premultiplyAlpha = false;
-      t.generateMipmaps = false;
-      t.minFilter = THREE.LinearFilter;
-      t.magFilter = THREE.LinearFilter;
-      t.wrapS = repeatS ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
-      t.wrapT = repeatT ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+      const ws = repeatS ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+      const wt = repeatT ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+      let dirty = false;
+      if (t.premultiplyAlpha !== false) {
+        t.premultiplyAlpha = false;
+        dirty = true;
+      }
+      if (!t.generateMipmaps) {
+        t.generateMipmaps = true;
+        dirty = true;
+      }
+      if (t.minFilter !== THREE.LinearMipmapNearestFilter) {
+        t.minFilter = THREE.LinearMipmapNearestFilter;
+        dirty = true;
+      }
+      if (t.magFilter !== THREE.LinearFilter) {
+        t.magFilter = THREE.LinearFilter;
+        dirty = true;
+      }
+      if (t.wrapS !== ws) {
+        t.wrapS = ws;
+        dirty = true;
+      }
+      if (t.wrapT !== wt) {
+        t.wrapT = wt;
+        dirty = true;
+      }
+      if (dirty) t.needsUpdate = true;
     };
     applyWrap(texture, trailRepeatU || mainRepeat, mainRepeat);
     applyWrap(maskTexture, maskRepeat, maskRepeat);
     applyWrap(mask02Texture, mask02Repeat, mask02Repeat);
     applyWrap(raodongTexture, legacyRepeat, legacyRepeat);
     if (this.trailSep) {
-      for (const t of [trailTexture, trailMaskTexture]) {
-        if (!t) continue;
-        t.premultiplyAlpha = false;
-        t.generateMipmaps = false;
-        t.minFilter = THREE.LinearFilter;
-        t.magFilter = THREE.LinearFilter;
-        t.wrapS = THREE.RepeatWrapping;
-        t.wrapT = THREE.RepeatWrapping;
-      }
+      applyWrap(trailTexture, true, true);
+      applyWrap(trailMaskTexture, true, true);
     }
 
     /**
@@ -4135,11 +4164,7 @@ export class ParticleAnimator {
      *   ⇒ 正好对应本引擎"一个系统 = 一个 `THREE.Mesh`、排序由它的 z 决定"）。
      *   缺省 `zShift = 0` ⇒ 与 P3 之前逐位一致。
      */
-    this.mesh.position.set(
-      positionX,
-      positionY,
-      layerZ + this.zShift
-    );
+    this.mesh.position.set(positionX, positionY, layerZ + this.zShift);
     this.lastEmitterX = this.mesh.position.x;
     this.lastEmitterY = this.mesh.position.y;
     this.lastEmitterMat = emitterMat2Of(this.mesh);
@@ -4970,8 +4995,15 @@ export class ParticleAnimator {
      */
     /** 形状自身绕本地 Z 的旋角（弧度；不含节点转角） */
     const shapeRotZ = ((sh && sh.rotZ) || 0) * DEG2RAD;
+    /** 形状自身绕本地 X / Y 的 3D 旋角（度 → 弧度；新字段 rotX/rotY，缺省 0） */
+    const shapeRotX = ((sh && sh.rotX) || 0) * DEG2RAD;
+    const shapeRotY = ((sh && sh.rotY) || 0) * DEG2RAD;
+    const hasShape3D =
+      Math.abs(shapeRotX) > 1e-12 || Math.abs(shapeRotY) > 1e-12;
     /** 旧 2D 口径的合角 = shape.rotZ + nodeRotZ（仅 `nodeQuat` 缺省时使用） */
     const rot = shapeRotZ + c.nodeRotZ * DEG2RAD;
+    const nodeRotRad = c.nodeRotZ * DEG2RAD;
+    const su = s * u;
     /**
      * `m_Scale` 缺省 / 非有限 ⇒ 1；**显式 0 保留压扁语义**（Unity 实测：
      * S9 `niao` 的 `m_Scale=(1,0,1)` 会把本地 Y 压成 0 —— 旧实现把 0 当成 1）。
@@ -4998,19 +5030,60 @@ export class ParticleAnimator {
      * 返回 **prefab 单位**（调用方乘 `s*u`）。
      */
     const useNq = this.hasNq;
+    /**
+     * 形状本地 3D 旋角：Unity `Quaternion.Euler(x,y,z)` → `Rx·Ry·Rz`（先 Rz、
+     * 再 Ry、再 Rx）。rotX=rotY=0 时逐位退回旧的 `rotVec(x,y,shapeRotZ)`（Rz），
+     * 保证既有 config 的采样零回归。Aurora_S5 `yinpu_q` 的 Cone 底面因此从
+     * XY 平面转进 XZ 平面（屏幕投影成一条线段），锥轴本地 +Z → 本地 −Y。
+     */
+    const rotShape3 = (x: number, y: number, z: number) => {
+      if (!hasShape3D) {
+        const rr = rotVec(x, y, shapeRotZ);
+        return { x: rr.x, y: rr.y, z };
+      }
+      let px = x;
+      let py = y;
+      let pz = z;
+      if (shapeRotZ) {
+        const cs = Math.cos(shapeRotZ);
+        const sn = Math.sin(shapeRotZ);
+        const nx = px * cs - py * sn;
+        const ny = px * sn + py * cs;
+        px = nx;
+        py = ny;
+      }
+      if (shapeRotY) {
+        const cs = Math.cos(shapeRotY);
+        const sn = Math.sin(shapeRotY);
+        const nx = px * cs + pz * sn;
+        const nz = -px * sn + pz * cs;
+        px = nx;
+        pz = nz;
+      }
+      if (shapeRotX) {
+        const cs = Math.cos(shapeRotX);
+        const sn = Math.sin(shapeRotX);
+        const ny = py * cs - pz * sn;
+        const nz = py * sn + pz * cs;
+        py = ny;
+        pz = nz;
+      }
+      return { x: px, y: py, z: pz };
+    };
     const placeNq = (lx: number, ly: number, lz: number) => {
-      const rr = rotVec(lx, ly, shapeRotZ);
+      const rr = rotShape3(lx, ly, lz);
       const px = rr.x + offLX;
       const py = rr.y + offLY;
+      const pz = rr.z;
       return {
-        x: this.nbxX * px + this.nbyX * py + this.nbzX * lz,
-        y: this.nbxY * px + this.nbyY * py + this.nbzY * lz,
-        z: this.nbxZ * px + this.nbyZ * py + this.nbzZ * lz,
+        x: this.nbxX * px + this.nbyX * py + this.nbzX * pz,
+        y: this.nbxY * px + this.nbyY * py + this.nbzY * pz,
+        z: this.nbxZ * px + this.nbyZ * py + this.nbzZ * pz,
       };
     };
     /** `nodeQuat` 路径的本地方向向量 → 世界（屏幕 x/y + 深度 z）单位向量 */
     const dirNq = (dx: number, dy: number, dz: number) => {
-      const rr = rotVec(dx, dy, shapeRotZ);
+      const rr = rotShape3(dx, dy, dz);
       const w = quatRotate3(
         this.nqx,
         this.nqy,
@@ -5018,9 +5091,37 @@ export class ParticleAnimator {
         this.nqw,
         rr.x,
         rr.y,
-        dz
+        rr.z
       );
       return { x: w[0], y: w[1], z: w[2] };
+    };
+    /**
+     * 非 `nodeQuat` 路径的 3D 形状变换（仅在 rotX/rotY 非零时走）：形状旋角 →
+     * `m_Position` 平移 → 节点绕 Z 旋角 → 乘 `s*u` 折到世界单位。旧路径保留
+     * 原来的 `rot = rotZ + nodeRotZ` 2D 口径（逐位不变）。
+     */
+    const placeWorldShape3 = (lx: number, ly: number, lz: number) => {
+      const rr = rotShape3(lx, ly, lz);
+      let px = rr.x + offLX;
+      let py = rr.y + offLY;
+      const pz = rr.z;
+      if (nodeRotRad) {
+        const nr = rotVec(px, py, nodeRotRad);
+        px = nr.x;
+        py = nr.y;
+      }
+      return { x: px * su, y: py * su, z: pz * su };
+    };
+    const dirWorldShape3 = (dx: number, dy: number, dz: number) => {
+      if (useNq) {
+        return dirNq(dx, dy, dz);
+      }
+      const rr = rotShape3(dx, dy, dz);
+      if (nodeRotRad) {
+        const nr = rotVec(rr.x, rr.y, nodeRotRad);
+        return { x: nr.x, y: nr.y, z: rr.z };
+      }
+      return { x: rr.x, y: rr.y, z: rr.z };
     };
     /**
      * 节点四元数是否把本地 XY 平面**掰出屏幕平面**：`nbz` = 本地 +Z 的世界方向，
@@ -5178,18 +5279,22 @@ export class ParticleAnimator {
       const px0 = rpa > 0 ? cpx + rpx : cpx;
       const py0 = rpa > 0 ? cpy + rpy : cpy;
       const pz0 = rpa > 0 ? rpz : 0;
-      let wp: { x: number; y: number };
       if (useNq) {
         const q = placeNq(px0, py0, pz0);
-        wp = { x: q.x * s * u, y: q.y * s * u };
+        p.x = q.x * s * u;
+        p.y = q.y * s * u;
         p.z = q.z * s * u;
+      } else if (hasShape3D) {
+        const q = placeWorldShape3(px0, py0, pz0);
+        p.x = q.x;
+        p.y = q.y;
+        p.z = q.z;
       } else {
         const rr = rotVec(px0, py0, rot);
-        wp = { x: rr.x * s * u + offX, y: rr.y * s * u + offY };
+        p.x = rr.x * s * u + offX;
+        p.y = rr.y * s * u + offY;
         if (rpa > 0) p.z = pz0 * s * u;
       }
-      p.x = wp.x;
-      p.y = wp.y;
       // 径向方向（本地 φ → 世界 = φ + rot）；速度量级不因形状变化
       p.localRot = rot;
       const spd10 = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
@@ -5197,6 +5302,11 @@ export class ParticleAnimator {
         // Unity 的径向方向是本地单位向量 `(cosφ, sinφ, 0)` 经节点变换后的世界投影；
         // 本地 Y 指向屏幕深度时（`nodeQuat` 场景）其屏幕分量为 0、速度幅值也随投影缩短。
         const d10 = dirNq(Math.cos(phi), Math.sin(phi), 0);
+        p.vx = d10.x * spd10;
+        p.vy = d10.y * spd10;
+        p.vz = d10.z * spd10;
+      } else if (hasShape3D) {
+        const d10 = dirWorldShape3(Math.cos(phi), Math.sin(phi), 0);
         p.vx = d10.x * spd10;
         p.vy = d10.y * spd10;
         p.vz = d10.z * spd10;
@@ -5239,22 +5349,31 @@ export class ParticleAnimator {
       const ex0 = rpa > 0 ? x12 * scX + rpx : x12 * scX;
       const ey0 = rpa > 0 ? rpy : 0;
       const ez0 = rpa > 0 ? rpz : 0;
-      let wp: { x: number; y: number };
       if (useNq) {
         const q = placeNq(ex0, ey0, ez0);
-        wp = { x: q.x * s * u, y: q.y * s * u };
+        p.x = q.x * s * u;
+        p.y = q.y * s * u;
         p.z = q.z * s * u;
+      } else if (hasShape3D) {
+        const q = placeWorldShape3(ex0, ey0, ez0);
+        p.x = q.x;
+        p.y = q.y;
+        p.z = q.z;
       } else {
         const rr = rotVec(ex0, ey0, rot);
-        wp = { x: rr.x * s * u + offX, y: rr.y * s * u + offY };
+        p.x = rr.x * s * u + offX;
+        p.y = rr.y * s * u + offY;
         if (rpa > 0) p.z = ez0 * s * u;
       }
-      p.x = wp.x;
-      p.y = wp.y;
       p.localRot = rot;
       const spd12 = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
       if (useNq) {
         const d12 = dirNq(0, 1, 0); // 本地 +Y
+        p.vx = d12.x * spd12;
+        p.vy = d12.y * spd12;
+        p.vz = d12.z * spd12;
+      } else if (hasShape3D) {
+        const d12 = dirWorldShape3(0, 1, 0);
         p.vx = d12.x * spd12;
         p.vy = d12.y * spd12;
         p.vz = d12.z * spd12;
@@ -5304,6 +5423,11 @@ export class ParticleAnimator {
         p.x = q.x * s * u;
         p.y = q.y * s * u;
         p.z = q.z * s * u;
+      } else if (hasShape3D) {
+        const q = placeWorldShape3(ox2, oy2, oz2);
+        p.x = q.x;
+        p.y = q.y;
+        p.z = q.z;
       } else {
         const off = rotVec(ox2, oy2, rot);
         p.x = offX + off.x * s * u;
@@ -5315,6 +5439,11 @@ export class ParticleAnimator {
       if (useNq) {
         // Box 的默认发射方向是本地 +Z（经节点四元数投影）
         const dB = dirNq(0, 0, 1);
+        p.vx = dB.x * spd;
+        p.vy = dB.y * spd;
+        p.vz = dB.z * spd;
+      } else if (hasShape3D) {
+        const dB = dirWorldShape3(0, 0, 1);
         p.vx = dB.x * spd;
         p.vy = dB.y * spd;
         p.vz = dB.z * spd;
@@ -5371,6 +5500,11 @@ export class ParticleAnimator {
         p.x = q.x * s * u;
         p.y = q.y * s * u;
         p.z = q.z * s * u;
+      } else if (hasShape3D) {
+        const q = placeWorldShape3(lx2, ly2, lz2);
+        p.x = q.x;
+        p.y = q.y;
+        p.z = q.z;
       } else {
         const rr = rotVec(lx2, ly2, rot);
         p.x = offX + rr.x * s * u;
@@ -5382,6 +5516,11 @@ export class ParticleAnimator {
       const spd = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
       if (useNq) {
         const d = dirNq(0, 0, 1);
+        p.vx = d.x * spd;
+        p.vy = d.y * spd;
+        p.vz = d.z * spd;
+      } else if (hasShape3D) {
+        const d = dirWorldShape3(0, 0, 1);
         p.vx = d.x * spd;
         p.vy = d.y * spd;
         p.vz = d.z * spd;
@@ -5434,6 +5573,11 @@ export class ParticleAnimator {
         p.x = q.x * s * u;
         p.y = q.y * s * u;
         p.z = q.z * s * u;
+      } else if (hasShape3D) {
+        const q = placeWorldShape3(dpx, dpy, dpz);
+        p.x = q.x;
+        p.y = q.y;
+        p.z = q.z;
       } else {
         const rr2 = rotVec(dpx, dpy, rot);
         p.x = offX + rr2.x * s * u;
@@ -5458,6 +5602,11 @@ export class ParticleAnimator {
       }
       if (useNq) {
         const d = dirNq(dx, dy, dz);
+        p.vx = d.x * spd;
+        p.vy = d.y * spd;
+        p.vz = d.z * spd;
+      } else if (hasShape3D) {
+        const d = dirWorldShape3(dx, dy, dz);
         p.vx = d.x * spd;
         p.vy = d.y * spd;
         p.vz = d.z * spd;
@@ -5618,6 +5767,17 @@ export class ParticleAnimator {
         p.x = q.x * su;
         p.y = q.y * su;
         p.z = q.z * su;
+      } else if (hasShape3D) {
+        // 3D shape rotation (m_Rotation x/y): rotate the full local cone sample,
+        // including the ConeVolume axial offset, before node Z rotation.
+        const q = placeWorldShape3(
+          Math.cos(phi) * rho * invSu * scX + (rpa > 0 ? rpx : 0),
+          Math.sin(phi) * rho * invSu * scY + (rpa > 0 ? rpy : 0),
+          t * invSu + (rpa > 0 ? rpz : 0)
+        );
+        p.x = q.x;
+        p.y = q.y;
+        p.z = q.z;
       } else {
         const wp = shapeXform(
           Math.cos(phi) * rho,
@@ -5663,6 +5823,19 @@ export class ParticleAnimator {
         p.vx = (d.x / len) * spd;
         p.vy = (d.y / len) * spd;
         p.vz = (d.z / len) * spd;
+      } else if (hasShape3D) {
+        // Same local 3-D cone direction as the nodeQuat path, but projected
+        // through the shape Euler rotation + node Z rotation (no quaternion).
+        const lat = kAx * ratio;
+        const d = dirWorldShape3(
+          Math.cos(phi) * lat * scX,
+          Math.sin(phi) * lat * scY,
+          shapeScale(sh.boxZ)
+        );
+        const len = Math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z) || 1;
+        p.vx = (d.x / len) * spd;
+        p.vy = (d.y / len) * spd;
+        p.vz = (d.z / len) * spd;
       } else {
         const angleRad = Math.min(
           89.99 * DEG2RAD,
@@ -5686,35 +5859,63 @@ export class ParticleAnimator {
        */
       const R = (sh.radius || 0) * s * u;
       const th = Math.min(1, Math.max(0, sh.radiusThickness ?? 1));
-      const rho = R * (1 - th + th * Math.sqrt(r.next()));
+      const radFrac = 1 - th + th * Math.sqrt(r.next());
+      const rho = R * radFrac;
       const phi =
         sh.arcMode === 3
           ? (this.emittedInBatch / Math.max(1, this.batchCount)) *
             (sh.arc ?? 360) *
             DEG2RAD
           : r.next() * (sh.arc ?? 360) * DEG2RAD;
-      const wp = shapeXform(
-        Math.cos(phi) * rho,
-        Math.sin(phi) * rho,
-        scX,
-        scY,
-        rot,
-        offX,
-        offY
-      );
-      if (rpa > 0) {
-        const ro = rotVec(rpaOff(scX) * s * u, rpaOff(scY) * s * u, rot);
-        p.x = wp.x + ro.x;
-        p.y = wp.y + ro.y;
-        p.z = rpaOff(scZ) * s * u;
+      if (hasShape3D) {
+        const rhoPre = (sh.radius || 0) * radFrac;
+        const rpx = rpaOff(scX);
+        const rpy = rpaOff(scY);
+        const rpz = rpaOff(scZ);
+        const lx = Math.cos(phi) * rhoPre * scX + (rpa > 0 ? rpx : 0);
+        const ly = Math.sin(phi) * rhoPre * scY + (rpa > 0 ? rpy : 0);
+        const lz = rpa > 0 ? rpz : 0;
+        if (useNq) {
+          const q = placeNq(lx, ly, lz);
+          p.x = q.x * su;
+          p.y = q.y * su;
+          p.z = q.z * su;
+        } else {
+          const q = placeWorldShape3(lx, ly, lz);
+          p.x = q.x;
+          p.y = q.y;
+          p.z = q.z;
+        }
+        p.localRot = rot;
+        const spd = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
+        const d = dirWorldShape3(0, 0, 1);
+        p.vx = d.x * spd;
+        p.vy = d.y * spd;
+        p.vz = d.z * spd;
       } else {
-        p.x = wp.x;
-        p.y = wp.y;
+        const wp = shapeXform(
+          Math.cos(phi) * rho,
+          Math.sin(phi) * rho,
+          scX,
+          scY,
+          rot,
+          offX,
+          offY
+        );
+        if (rpa > 0) {
+          const ro = rotVec(rpaOff(scX) * s * u, rpaOff(scY) * s * u, rot);
+          p.x = wp.x + ro.x;
+          p.y = wp.y + ro.y;
+          p.z = rpaOff(scZ) * s * u;
+        } else {
+          p.x = wp.x;
+          p.y = wp.y;
+        }
+        p.localRot = rot;
+        const spd = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
+        p.vx = Math.cos(dirAngle) * spd;
+        p.vy = Math.sin(dirAngle) * spd;
       }
-      p.localRot = rot;
-      const spd = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
-      p.vx = Math.cos(dirAngle) * spd;
-      p.vy = Math.sin(dirAngle) * spd;
     } else {
       const spd = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
       /**
@@ -8226,10 +8427,10 @@ export class ParticleAnimator {
         );
         if (trailSep) trailCount = trailEnd - trailRegionBase;
         else n = trailEnd;
-        // Unity 的 Trail 是叠加在默认渲染上的；RenderMode=None(5) 才只画丝带。
-        // Mesh 档需要同时画网格（hudie 蝴蝶：丝带 + 翅翼网格）；其余旧 trail 粒子
-        // 保持历史行为（只画丝带），避免历史工程顶点数变化。
-        if (this.rMode !== 4) {
+        // Unity 的 Trail 是叠加在默认渲染上的；只有 RenderMode=None(5) 才只画丝带。
+        // Mesh(4) 同时画网格（hudie 蝴蝶）；Billboard/Stretched/Horizontal/Vertical
+        // 同样要画默认图元（Aurora_S5 yinpu_q 蝴蝶本体曾因此消失，只剩丝带）。
+        if (this.rMode === 5) {
           continue;
         }
       }
@@ -8365,10 +8566,21 @@ export class ParticleAnimator {
        */
       let ang = p.rot + (gr && gr.rotateSelf === true ? gAng : 0);
       if (this.rAlignVel) {
-        const vvy0 = p.vy + p.gvy;
-        const vl0 = Math.hypot(p.vx, vvy0);
-        if (vl0 > 1e-6) {
-          ang = Math.atan2(vvy0, p.vx);
+        // RenderAlignment=Velocity aligns with the *actual* per-frame velocity
+        // (displacement/dt, including VelocityModule/radial/orbital/force/
+        // gravity/clamp), same as Stretched/Mesh. Using the spawn velocity
+        // leaves Aurora_S5 yinpu_q (startSpeed=0, motion only from
+        // VelocityModule y=-202.5) at startRotation instead of its 171.6° path.
+        let vx0 = p.rvx;
+        let vy0 = p.rvy;
+        if (Math.hypot(vx0, vy0) <= 1e-6) {
+          // Frozen frame (pdt=0) / not simulated yet: fall back to the stored
+          // persistent velocity (+ gravity accumulation).
+          vx0 = p.vx;
+          vy0 = p.vy + p.gvy;
+        }
+        if (Math.hypot(vx0, vy0) > 1e-6) {
+          ang = Math.atan2(vy0, vx0);
         }
       }
       /**
