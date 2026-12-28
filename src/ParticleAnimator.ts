@@ -5025,16 +5025,19 @@ export class ParticleAnimator {
     const offX = offLX * s * u;
     const offY = offLY * s * u;
     /**
-     * `nodeQuat` 路径：先做形状自身的缩放 / 绕 Z 旋转 / 平移（全部在 prefab 本地单位里），
-     * 再用节点世界四元数投影到屏幕 xy，最后乘 `localScale×unitScale` 折到引擎世界单位。
+     * `nodeQuat` 路径：先做形状自身的缩放 / 3D 旋转（Unity Euler Z→X→Y；纯 Z 旧口径
+     * 即 `shapeRotZ`）/ 平移（全部在 prefab 本地单位里），再用节点世界四元数投影到
+     * 屏幕 xy，最后乘 `localScale×unitScale` 折到引擎世界单位。
      * 返回 **prefab 单位**（调用方乘 `s*u`）。
      */
     const useNq = this.hasNq;
     /**
-     * 形状本地 3D 旋角：Unity `Quaternion.Euler(x,y,z)` → `Rx·Ry·Rz`（先 Rz、
-     * 再 Ry、再 Rx）。rotX=rotY=0 时逐位退回旧的 `rotVec(x,y,shapeRotZ)`（Rz），
-     * 保证既有 config 的采样零回归。Aurora_S5 `yinpu_q` 的 Cone 底面因此从
-     * XY 平面转进 XZ 平面（屏幕投影成一条线段），锥轴本地 +Z → 本地 −Y。
+     * 形状本地 3D 旋角：Unity `Quaternion.Euler(x,y,z)` 的欧拉顺序是 **Z→X→Y**，
+     * 即矩阵 `Ry·Rx·Rz`（先 Rz、再 Rx、再 Ry；与同文件 `rotEuler3` 及 Mesh
+     * `R = Ry(ey)·Rx(ex)·Rz(ez)` 口径一致）。rotX=rotY=0 时逐位退回旧的
+     * `rotVec(x,y,shapeRotZ)`（Rz），保证既有 config 的采样零回归。Aurora_S5
+     * `yinpu_q` 的 Cone 底面因此从 XY 平面转进 XZ 平面（屏幕投影成一条线段），
+     * 锥轴本地 +Z → 本地 −Y。
      */
     const rotShape3 = (x: number, y: number, z: number) => {
       if (!hasShape3D) {
@@ -5052,20 +5055,20 @@ export class ParticleAnimator {
         px = nx;
         py = ny;
       }
-      if (shapeRotY) {
-        const cs = Math.cos(shapeRotY);
-        const sn = Math.sin(shapeRotY);
-        const nx = px * cs + pz * sn;
-        const nz = -px * sn + pz * cs;
-        px = nx;
-        pz = nz;
-      }
       if (shapeRotX) {
         const cs = Math.cos(shapeRotX);
         const sn = Math.sin(shapeRotX);
         const ny = py * cs - pz * sn;
         const nz = py * sn + pz * cs;
         py = ny;
+        pz = nz;
+      }
+      if (shapeRotY) {
+        const cs = Math.cos(shapeRotY);
+        const sn = Math.sin(shapeRotY);
+        const nx = px * cs + pz * sn;
+        const nz = -px * sn + pz * cs;
+        px = nx;
         pz = nz;
       }
       return { x: px, y: py, z: pz };
