@@ -3722,13 +3722,17 @@ export class ParticleAnimator {
         if (ok) {
           const posXY = new Float32Array(nv * 2);
           const zArr = new Float32Array(nv);
+          // Treat near-zero float32 residue as a planar 2D mesh. Exported planar Unity
+          // meshes carry Z jitter around 5e-7..4.3e-5; switching them to mesh3D bypasses
+          // legacy 2D rotation/meshExtendU. Real 3D meshes in this corpus start at 3.39e-4.
+          const MESH_Z_EPS = 1e-4;
           let anyZ = false;
           for (let i = 0; i < nv; i++) {
             if (stride3 === 3) {
               posXY[i * 2] = Number(msh.positions[i * 3]) || 0;
               posXY[i * 2 + 1] = Number(msh.positions[i * 3 + 1]) || 0;
               zArr[i] = Number(msh.positions[i * 3 + 2]) || 0;
-              if (Math.abs(zArr[i]) > 1e-7) anyZ = true;
+              if (Math.abs(zArr[i]) > MESH_Z_EPS) anyZ = true;
             } else {
               posXY[i * 2] = Number(msh.positions[i * 2]) || 0;
               posXY[i * 2 + 1] = Number(msh.positions[i * 2 + 1]) || 0;
@@ -3740,7 +3744,7 @@ export class ParticleAnimator {
             for (let i = 0; i < nv; i++) {
               const zv = Number(zSrc[i]);
               zArr[i] = Number.isFinite(zv) ? zv : 0;
-              if (Math.abs(zArr[i]) > 1e-7) anyZ = true;
+              if (Math.abs(zArr[i]) > MESH_Z_EPS) anyZ = true;
             }
           }
           this.rMeshPos = posXY;
@@ -5372,6 +5376,8 @@ export class ParticleAnimator {
     /** 生效的 unitScale（透视=config 的 s(z_mesh)；正交=常数 s，见 `this.unitScale`） */
     const u = this.unitScale;
     const s = c.localScale;
+    /** Y 轴缩放折算：非均匀节点用 `localScaleY`（缺省/非有限回退 `localScale`，与旧行为逐位一致）。 */
+    const sY = Number.isFinite(c.localScaleY) ? (c.localScaleY as number) : s;
     /** 尺寸人工系数（默认 1；见 ParticleMeshConfig.sizeScale 的说明）。**只乘尺寸**。
      *  用 Number.isFinite 而非 `??`：`??` 只挡 undefined/null，挡不住 NaN / Infinity
      *  —— 那两者会绕过 buildGeometry() 里 `hw <= 0.01` 的守卫（`NaN <= 0.01` 为 false），
@@ -5526,9 +5532,9 @@ export class ParticleAnimator {
       life,
       birthTime,
       simDt: spawnAge,
-      // 最终显示尺寸 = 初始大小 × localScale × 世界换算 × 人工尺寸系数
+      // 最终显示尺寸 = 初始大小 × localScale(X/Y) × 世界换算 × 人工尺寸系数
       sizeX: sizeA * s * u * sizeK,
-      sizeY: sizeB * s * u * sizeK,
+      sizeY: sizeB * sY * u * sizeK,
       // Mesh particles with 3D vertices also scale local Z by startSizeZ
       // (Unity Mesh renderer uses startSizeX/Y/Z when size3D=true; legacy 2D
       // meshes never read this). Sampled AFTER all existing spawn RNG draws
@@ -9869,8 +9875,24 @@ export class ParticleAnimator {
       let meshM3: number[] | null = null;
       let meshM3Rows: number[] | null = null;
       if (mesh3D) {
-        // Mesh 3D uses the opposite Z sign to Billboard (Unity P1Probe): +rawZ.
-        const zRzM = this.rRoll ? -p.rot : 0;
+        // Z rotation basis for mesh3D:
+        // - Velocity alignment keeps the P1Probe-calibrated `-p.rot` (Ennis_S4 /
+        //   Lilyiro_S5 butterflies, _regress/152). For startRotation3D `-p.rot == +p.eulerZ`.
+        // - Non-Velocity WITH independent 3D Euler state (startRotation3D or separate X/Y
+        //   rotation axes) must pass `+p.eulerZ` alongside `p.eulerX, p.eulerY` — this is
+        //   the P1Probe Mesh View convention (rot(80,90,90) fixture). Do NOT use `p.tiltOn`
+        //   here: pure Z startRotation3D leaves tiltOn=false while p.rot is still -eulerZ.
+        // - Non-Velocity WITHOUT 3D Euler state is planar rotation (p.rot includes
+        //   -startRotation and nodeRotZ): pass `+p.rot` to match legacy 2D `cs/sn` (+ang).
+        //   Old `-p.rot` inverted nodeRotZ (LightCloud_S2 cloud nodeRotZ=88.58° -> -88.58°).
+        const hasEuler3 = this.startRot3D || this.rotSepX || this.rotSepY;
+        const zRzM = !this.rRoll
+          ? 0
+          : this.rAlignVel
+            ? -p.rot
+            : hasEuler3
+              ? p.eulerZ
+              : p.rot;
         const R = mat3Euler(p.eulerX, p.eulerY, zRzM);
         // Unity P1Probe Mesh View q=Q vs q=I: mesh orientation is camera/View
         // aligned and does NOT multiply nodeQuat; nodeQuat only rotates the

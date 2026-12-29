@@ -1170,6 +1170,32 @@ def resolve_local_scale(
     return float(raw.get("wsx", 1.0))
 
 
+def resolve_local_scale_y(
+    raw: dict[str, Any],
+    ps: dict[str, Any],
+    ui_canvas_inverse_scale: float = UI_CANVAS_INVERSE_SCALE_DEFAULT,
+) -> float:
+    """Y-axis counterpart of :func:`resolve_local_scale` for non-uniform node scale.
+
+    Unity Hierarchy scaling scales particle sizeY by the node world Y scale (``wsy``)
+    and Local scaling by its own ``local_scale[1]``. The old model only exported the
+    X scale and the runtime multiplied it into sizeY as well, stretching tall/wide
+    non-uniform emitters vertically by ``wsx/wsy`` (e.g. LightCloud_S2 ``shui`` has
+    local_scale [62.89, 15.21, 32.34], so waves were 4.13x too tall and reached the sky).
+    """
+    scaling_mode = int(ps.get("scalingMode", raw.get("scaling_mode", 0)) or 0)
+    if scaling_mode == 1:
+        own_scale = raw.get("local_scale")
+        if isinstance(own_scale, (list, tuple)) and own_scale:
+            own_y = float(own_scale[1]) if len(own_scale) > 1 else float(own_scale[0])
+        elif isinstance(own_scale, (int, float)):
+            own_y = float(own_scale)
+        else:
+            own_y = 1.0
+        return own_y * float(ui_canvas_inverse_scale)
+    return float(raw.get("wsy", raw.get("wsx", 1.0)))
+
+
 # Warning threshold for scalingMode=Local nodes (own scale in world units).
 # Only one background particle node across all 248 skin background prefabs
 # exceeds it (Benten_S4 `cahihonghuan`, own 59.3 world units -> 2223.75 design
@@ -2094,6 +2120,9 @@ def build_particle_model(
             model["dissolveWrap"] = d_wrap
     # P1 optional fields: only emitted when present / non-default so older
     # configs without these Unity features stay byte-identical.
+    local_scale_y = resolve_local_scale_y(raw, ps, ui_canvas_inverse_scale)
+    if math.isfinite(local_scale_y) and abs(local_scale_y - local_scale) > max(1e-6, abs(local_scale) * 1e-3):
+        model["localScaleY"] = local_scale_y
     model.update(_rotation_separate_axes_fields(rot_m, extended))
     model.update(_start_rotation_3d_fields(init, extended))
     if ring_buffer_mode != 0:

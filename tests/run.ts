@@ -1395,5 +1395,120 @@ const bounds = (g: any): any => {
   );
 }
 
+// ── 2026-12-30 fixes: non-uniform localScaleY + planar Z-dust + mesh3D non-Velocity Z sign ──
+{
+  console.log('\n[localScaleY / planar Z dust / non-Velocity mesh3D Z sign]');
+  // 1) Non-uniform localScaleY scales sizeY only; sizeLocalY (parent inherit) stays local.
+  const mkNonUniform = (over: any) =>
+    makeBase(
+      'nu',
+      Object.assign(
+        {
+          startSize: K(2),
+          size3D: true,
+          startSizeY: K(4),
+          localScale: 62.89,
+          unitScale: 2,
+          renderer: { renderMode: 0, alignment: 0, pivot: [0, 0, 0] },
+        },
+        over
+      )
+    );
+  const aNU = anim(mkNonUniform({ localScaleY: 15.21 }));
+  aNU.update(0.01);
+  const pNU = aNU.particles[0];
+  chk(
+    'non-uniform localScaleY multiplies sizeY by Y scale (not X localScale)',
+    near(pNU.sizeX, 2 * 62.89 * 2, 1e-3) && near(pNU.sizeY, 4 * 15.21 * 2, 1e-3) &&
+      near(pNU.sizeLocalY, 4, 1e-6),
+    `sizeX=${pNU.sizeX?.toFixed(2)} sizeY=${pNU.sizeY?.toFixed(2)} sizeLocalY=${pNU.sizeLocalY}`
+  );
+  const aU = anim(mkNonUniform({}));
+  aU.update(0.01);
+  const pU = aU.particles[0];
+  chk(
+    'omitted localScaleY keeps legacy localScale scaling for sizeY',
+    near(pU.sizeY, 4 * 62.89 * 2, 1e-3)
+  );
+
+  // 2) positionsZ float32 residue (<=1e-4) must keep legacy 2D path (same vertices as no Z).
+  const planarMesh = {
+    name: 'planar',
+    positions: [0, 0, 2, 0, 2, 1, 0, 1],
+    positionsZ: [2.6e-6, -3.1e-6, 1.2e-6, 0],
+    uv0: [0, 0, 1, 0, 1, 1, 0, 1],
+    indices: [0, 1, 2, 0, 2, 3],
+    scale: 1,
+  };
+  const mkPlanar = (msh: any) =>
+    makeBase(
+      'planar',
+      Object.assign({}, {
+        startSize: K(10),
+        startRotation: K(0),
+        emission: { rateOverTime: K(0), bursts: [{ time: 0, count: K(1) }] },
+        nodeRotZ: 88.58,
+        renderer: { renderMode: 4, alignment: 2, pivot: [0, 0, 0], mesh: msh },
+      })
+    );
+  const dustA = anim(mkPlanar(planarMesh));
+  dustA.update(0.01);
+  const noZMesh = Object.assign({}, planarMesh);
+  delete (noZMesh as any).positionsZ;
+  const cleanA = anim(mkPlanar(noZMesh));
+  cleanA.update(0.01);
+  const gd = geom(dustA);
+  const gc = geom(cleanA);
+  chk(
+    'mesh positionsZ float32 residue (~3e-6) stays on legacy 2D path (nodeRotZ=88.58 preserved)',
+    gd.n === gc.n && gd.pos.every((v: number, i: number) => near(v, gc.pos[i], 1e-3)),
+    `n=${gd.n}/${gc.n} firstVert=(${gd.pos[0]?.toFixed(2)},${gd.pos[1]?.toFixed(2)})`
+  );
+  const realZMesh = Object.assign({}, planarMesh, { positionsZ: [0, 0.5, 0.5, 0] });
+  const realZA = anim(mkPlanar(realZMesh));
+  realZA.update(0.01);
+  chk(
+    'real positionsZ (0.5 > 1e-4) still enters mesh3D path',
+    realZA.rMeshZ !== null
+  );
+
+  // 3) Non-Velocity mesh3D at eulerX=eulerY=0 must equal legacy 2D rotation (+p.rot),
+  //    while Velocity-aligned mesh3D keeps the P1Probe-calibrated -p.rot branch.
+  const triWing = {
+    name: 'w',
+    positions: [0.3, -0.2, 1.1, 0.4, 0.6, 0.9],
+    positionsZ: [0.1, 0.4, -0.2],
+    uv0: [0, 0, 1, 0, 0.5, 1],
+    indices: [0, 1, 2],
+    scale: 1,
+  };
+  const mkRotMesh = (msh: any, over: any = {}) =>
+    makeBase(
+      'rotm',
+      Object.assign(
+        {
+          startSize: K(3),
+          startRotation: K(37 * (Math.PI / 180)),
+          emission: { rateOverTime: K(0), bursts: [{ time: 0, count: K(1) }] },
+          renderer: { renderMode: 4, alignment: 2, pivot: [0, 0, 0], mesh: msh },
+        },
+        over
+      )
+    );
+  const legacyRot = anim(mkRotMesh(triWing));
+  legacyRot.rMeshZ = null; // force legacy 2D path on identical frozen instance
+  legacyRot.update(0.01);
+  const gl = geom(legacyRot);
+  legacyRot.rMeshZ = new Float32Array([0.1, 0.4, -0.2]);
+  legacyRot.update(0.01);
+  const gm = geom(legacyRot);
+  chk(
+    'non-Velocity mesh3D with eulerX=eulerY=0 matches legacy 2D +p.rot vertices',
+    gl.n === gm.n &&
+      gl.pos.every((v: number, i: number) => near(v, gm.pos[i], 1e-3)),
+    `legacy[0]=(${gl.pos[0]?.toFixed(3)},${gl.pos[1]?.toFixed(3)}) mesh3D[0]=(${gm.pos[0]?.toFixed(3)},${gm.pos[1]?.toFixed(3)})`
+  );
+}
+
 console.log(`\nresult: pass=${pass} fail=${fail}`);
 if (fail) throw new Error('runtime tests failed');

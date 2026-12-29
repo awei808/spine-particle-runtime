@@ -8,7 +8,9 @@ from spine_particle_decoder.particle import (
     _trail_material_fields,
     build_particle_model,
     resolve_local_scale,
+    resolve_local_scale_y,
 )
+from spine_particle_decoder.prefab_walk import _skeleton_time_scale
 from spine_particle_decoder.game_framing import derive_world_unit_scale
 from spine_particle_decoder.material import _material_alphe, _is_grab_pass, describe_material
 from spine_particle_decoder import material as material_mod
@@ -1073,6 +1075,95 @@ class ParticleP1GeometryRenderDecoderTest(unittest.TestCase):
         raw_false = self._raw(looping=False)
         built2, _ = self._build(raw_false, is_action_effect=True)
         self.assertIs(built2["model"]["looping"], False)
+
+
+class ParticleNonUniformScaleAndTimeScaleTest(unittest.TestCase):
+    def test_skeleton_time_scale_sanitization(self):
+        self.assertEqual(_skeleton_time_scale({}), 1.0)
+        self.assertEqual(_skeleton_time_scale({"timeScale": None}), 1.0)
+        self.assertEqual(_skeleton_time_scale({"timeScale": True}), 1.0)
+        self.assertEqual(_skeleton_time_scale({"timeScale": 0}), 1.0)
+        self.assertEqual(_skeleton_time_scale({"timeScale": -2}), 1.0)
+        self.assertEqual(_skeleton_time_scale({"timeScale": float("nan")}), 1.0)
+        self.assertEqual(_skeleton_time_scale({"timeScale": 1.0}), 1.0)
+        self.assertEqual(_skeleton_time_scale({"timeScale": 0.004999999888241291}), 0.005)
+        self.assertEqual(_skeleton_time_scale({"timeScale": 0.6299999952316284}), 0.63)
+        self.assertEqual(_skeleton_time_scale({"timeScale": 1.5}), 1.5)
+
+    def test_resolve_local_scale_y_modes(self):
+        # Hierarchy: uses world Y scale wsy, not wsx (LightCloud_S2 shui = 62.89 / 15.21)
+        self.assertAlmostEqual(
+            resolve_local_scale_y({"wsx": 62.89, "wsy": 15.21}, {"scalingMode": 0}), 15.21
+        )
+        # Local: uses own local_scale[1] * ui_canvas_inverse_scale
+        self.assertAlmostEqual(
+            resolve_local_scale_y(
+                {"wsx": 1, "local_scale": [62.89, 15.21, 32.34]}, {"scalingMode": 1}, 37.5
+            ),
+            15.21 * 37.5,
+        )
+        # Local scalar fallback: Y uses scalar own scale
+        self.assertAlmostEqual(
+            resolve_local_scale_y({"local_scale": 2.5}, {"scalingMode": 1}, 10.0), 25.0
+        )
+
+    def _build_with_scale(self, wsx, wsy):
+        raw = {
+            "node_name": "shui",
+            "path": "Root/shui",
+            "lq": (0, 0, 0, 1),
+            "wq": (0, 0, 0, 1),
+            "wsx": wsx,
+            "wsy": wsy,
+            "scale": 1.0,
+            "local_scale": [wsx, wsy, 1.0],
+            "ps": {
+                "scalingMode": 0,
+                "lengthInSec": 1.0,
+                "InitialModule": {
+                    "maxNumParticles": 2,
+                    "startLifetime": {"minMaxState": 0, "scalar": 2.0},
+                    "startSpeed": {"minMaxState": 0, "scalar": 0.0},
+                    "startSize": {"minMaxState": 0, "scalar": 1.0},
+                    "startColor": {
+                        "minMaxState": 0,
+                        "maxColor": {"r": 1, "g": 1, "b": 1, "a": 1},
+                    },
+                },
+                "EmissionModule": {
+                    "enabled": True,
+                    "rateOverTime": {"minMaxState": 0, "scalar": 10.0},
+                },
+            },
+            "renderer": {"m_RenderMode": 0},
+            "materials": [{"m_FileID": 0, "m_PathID": 1}],
+        }
+        mat = {
+            "name": "m",
+            "main_tex": {"name": "T"},
+            "mask_tex": None,
+            "additive": False,
+            "alphe": 1.0,
+            "drift_x": 0.0,
+            "drift_y": 0.0,
+            "uv_t_declared": False,
+            "tint": None,
+        }
+        with mock.patch(
+            "spine_particle_decoder.particle.describe_material", return_value=mat
+        ):
+            built = build_particle_model(
+                mock.Mock(), raw, [], extended=False, ui_canvas_inverse_scale=37.5
+            )
+        return built["model"]
+
+    def test_model_emits_local_scale_y_only_for_non_uniform(self):
+        m_non = self._build_with_scale(62.89, 15.21)
+        self.assertAlmostEqual(m_non["localScale"], 62.89)
+        self.assertAlmostEqual(m_non["localScaleY"], 15.21)
+        m_uni = self._build_with_scale(30.0, 30.0)
+        self.assertAlmostEqual(m_uni["localScale"], 30.0)
+        self.assertNotIn("localScaleY", m_uni)
 
 
 if __name__ == "__main__":

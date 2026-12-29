@@ -27,6 +27,23 @@ SKIP_BG_NAMES = {
 }
 
 
+def _skeleton_time_scale(ctt: dict[str, Any]) -> float:
+    """Read SkeletonGraphic/SkeletonAnimation `timeScale` (positive finite, default 1.0).
+
+    Returns 1.0 for missing, non-finite, non-positive or default-1 values so callers
+    can omit default emission. Rounded to 6 decimals to strip float32 serialization
+    noise (e.g. 0.004999999888 -> 0.005, 1.4999999 -> 1.5).
+    """
+    v = ctt.get("timeScale")
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return 1.0
+    fv = float(v)
+    if not math.isfinite(fv) or fv <= 0:
+        return 1.0
+    rounded = round(fv, 6)
+    return 1.0 if abs(rounded - 1.0) < 1e-6 else rounded
+
+
 def _limit_edge_of(name: str) -> str | None:
     low = (name or "").lower()
     if low in ("image_up", "image_top"):
@@ -573,6 +590,10 @@ class _WalkContext:
                             or wsy < 0.0
                             or qrot(wq, (0.0, 1.0, 0.0))[1] < -0.5,
                             "starting_animation": ctt.get("startingAnimation") or ctt.get("_animationName"),
+                            # SkeletonGraphic / SkeletonAnimation component playback speed.
+                            # Unity slow-motion background layers rely on this (e.g. Silenus_S2
+                            # Bg_03 timeScale=0.005 = 200x slower clouds). Missing/invalid/<=0 -> 1.0.
+                            "time_scale": _skeleton_time_scale(ctt),
                             "node_scale": (wsx, wsy),
                             "pivot_offset": None,
                         }

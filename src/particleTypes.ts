@@ -261,6 +261,13 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    *  需要它才能把 prefab 单位的坐标折回去 */
   localScale: number;
   /**
+   * 节点 Y 轴缩放折算（非均匀缩放节点专用，如 LightCloud_S2 `shui` 节点缩放
+   * `[62.89, 15.21, 32.34]` 时 `localScale=62.89`、`localScaleY=15.21`）。
+   * 缺省 / 非有限值 ⇒ 回退 `localScale`（等比缩放行为逐位不变）。
+   * 只作用于粒子图元尺寸 `sizeY`；发射器/速度/噪声的 `localScale` 口径不变。
+   */
+  localScaleY?: number;
+  /**
    * 视觉尺寸总缩放系数，默认 1。
    *
    * ★ 这是一个**全局等比**旋钮（不再按系统分别给值）。原实现只对 star/saoguang
