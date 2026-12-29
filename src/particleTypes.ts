@@ -123,6 +123,24 @@ export type ParticleMeshConfig = ParticleMeshBase & {
   /** 系统名（= prefab 里的节点名），仅用于调试/HUD */
   name: string;
   /**
+   * Unity `ParticleSystem.randomSeed` / `autoRandomSeed`（only written by the
+   * decoder when the prefab has `autoRandomSeed = false`, i.e. a fixed seed).
+   *
+   * Runtime seed rule:
+   *   · `autoRandomSeed === false` (or omitted) AND finite `randomSeed` ⇒
+   *     use the prefab's fixed seed verbatim (0 is a valid seed). The system
+   *     name is NOT mixed in, so two systems with the same fixed seed and the
+   *     same config produce the identical random sequence (Unity behaviour;
+   *     required for paired halves such as Ennis_S4 `hudie` / `hudie (1)`).
+   *   · otherwise (old configs without the fields) ⇒ legacy
+   *     `1013 + name.length * 7919` fallback, bit-identical to the old engine.
+   *
+   * When `autoRandomSeed` is explicitly `true`, the seed pair is ignored and
+   * the legacy fallback is used (decoder never emits that combination).
+   */
+  randomSeed?: number;
+  autoRandomSeed?: boolean;
+  /**
    * 把本粒子系统的渲染**裁剪到原游戏可见范围**（设计画幅 `config.width × config.height`
    * 对应的原始取景矩形，投影到本系统 `position.z` 平面）。
    *
@@ -331,7 +349,10 @@ export type ParticleMeshConfig = ParticleMeshBase & {
    *   · `restart()` 会把周期计数与 `stopped` 一起复位 ⇒ 每次触发都完整重放一遍。
    *   · **缺省 true** ⇒ 旧 config 逐位不变。非动作特效按 prefab 真值输出 `looping`
    *     （`looping=false` 显式下发；`true` 省略以保 config 形状/黄金配置零回归）；
-   *     动作特效强制 `looping=false`（见上）。
+   *     动作特效同样按 prefab 真值输出 `looping`（`true`/`false` 显式写出）。动作
+   *     播放期间运行时**honor prefab looping**（跨多个周期循环），动作结束/取消/
+   *     重置时宿主调用 `ParticleAnimator.stopEmitting()` 停止继续发射（已发粒子继续
+   *     淡出）；子发射器实例同样可在父粒子存活期循环，父死后停止发射。
    *   · S6 背景 `hua01`/`hua02` 数据上也是 `looping=false`，但既有观感是按"每 20 s
    *     一轮"验收的，由 Freesia_S6 的 profile override `looping: null` 移除该字段
    *     保留旧行为（不是引擎硬编码皮肤名）。
@@ -732,9 +753,22 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      * 按各自需要定，**不能擅自归一化**。`scale` 是留给数据层的调节旋钮（缺省 1）。
      */
     mesh?: {
+      /** xy pairs per vertex (stride 2; legacy) — see `positionsZ` for 3D meshes */
       positions: number[];
       uv0: number[];
       indices: number[];
+      /**
+       * Per-vertex z coordinate (length = vertex count), present only when the
+       * Unity Mesh has non-zero z (Ennis_S4 `fx_cf_hudie01` curved wing). Absent
+       * for legacy 2D mesh configs (runtime keeps the exact old 2D layout).
+       */
+      positionsZ?: number[];
+      /** Per-vertex normals (x,y,z triples) decoded from Unity channel 1
+       *  (stored for parity/diagnostics; current particle shader is unlit) */
+      normals?: number[];
+      /** Per-vertex tangents (x,y,z,w quads) decoded from Unity channel 2
+       *  (stored for parity/diagnostics; current particle shader is unlit) */
+      tangents?: number[];
       name?: string;
       scale?: number;
     };
@@ -885,7 +919,7 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      * `TextureSheetAnimationModule.fps`（帧/秒）：**只在 `timeMode = 2` 时生效**。
      * 官方 UI 措辞 *"Specify the Frames Per Second of the animation."* / 属性表
      * *"FPS — Sample frames based on the specified frames-per-second value."*
-     * ⇒ 帧号 = `startFrame + ⌊粒子年龄 × fps⌋`，再对帧数取模回绕。
+     * ⇒ 帧号 = `⌊startFrame×帧数 + 粒子年龄 × fps⌋`，再对帧数取模回绕。
      * 缺省 `30`（Unity 模板默认值；全包普查 13716 条里 13570 条就是 30）。
      */
     fps?: number;
@@ -898,7 +932,7 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      *   travelling faster than the maximum speed, then it uses the final frame. For all other
      *   speeds, the particle chooses a frame based on how far between the minimum and maximum
      *   value its speed is."*
-     * ⇒ `帧 = round(startFrame + rate × (帧数 − 1))`、`rate = clamp((|v| − min)/(max − min), 0, 1)`
+     * ⇒ `帧 = round(startFrame×帧数 + rate × (帧数 − 1))`、`rate = clamp((|v| − min)/(max − min), 0, 1)`
      *   —— 注意这是**按当前速度静态选帧**，**不是**"速度越快播得越快"（后者是常见误解）。
      *
      * ⚠️ 单位是**世界单位/秒**（与本引擎 `p.spd` 同口径）⇒ 构造时乘 `localScale × unitScale`。
@@ -906,14 +940,12 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      */
     speedRange?: [number, number];
     /**
-     * `TextureSheetAnimationModule.startFrame` —— **帧号**（不是归一化值）。
-     * 官方 UI 措辞 *"Phase the animation, so it starts on a frame other than 0."* /
-     * 手册 *"Allows you to specify which frame the particle animation should start on
-     * (useful for **randomly phasing the animation on each particle**)."*
-     * ⇒ 逐粒子从这条 MinMaxCurve 抽一个相位（复用既有的 `lifeMulMix(..., p.vmix)`，
-     *   **不额外消耗 rng**）。
-     * ⚠️ 官方把它**加在帧号上再做回绕**（feng3d `round(startFrame + frameOverTime × n)` 同向）；
-     *   本项目直接 `⌊startFrame + over×cycles×帧数⌋ % 帧数`。缺省 / 常量 0 ⇒ **逐位等于现状**。
+     * `TextureSheetAnimationModule.startFrame` —— **0..1 归一化相位**（Unity 官方
+     * ScriptReference：*"in the range 0 to 1"*；2026-12-29 修正，旧实现误当帧号）。
+     * 逐粒子从这条 MinMaxCurve 抽一个相位（复用 `lifeMulMix(..., p.vmix)`，不额外
+     * 消耗 rng）；实际帧偏移 = `startFrame × 帧数`（nF = 整表 tilesX×tilesY 或
+     * SingleRow 的 tilesX），再按各 timeMode 加到帧号上并对 nF 回绕。
+     * 缺省 / 常量 0 ⇒ `0×nF = 0`，与旧式逐位相同。
      */
     startFrame?: ParticleMinMax;
     /**
@@ -1000,6 +1032,46 @@ export type ParticleMeshConfig = ParticleMeshBase & {
   /** `_Mask_U` / `_Mask_V`：`_mask02` UV 随全局 `_Time.y` 的漂移速度（UV/秒） */
   mask02DriftX?: number;
   mask02DriftY?: number;
+  /**
+   * `FX_qqc/FX_rongjie_ruanbian` / `FX_qqc/FX_rongjie_ruanbian_add` dissolve
+   * material (`_Rongjie_tietu` noise mask + `_Rongjie/_Edge_width/_Ruanying`
+   * thresholds + `_Main_color/_Edge_color` + `_Alpha`). Decoded by
+   * `material.py` only for those two shaders; absent ⇒ generic shader path.
+   *
+   * Runtime formula (verbatim from the compiled GLES fragment programs in
+   * `work/audit/shaders_glsl/0029_*` and `0006_*`):
+   *   rj   = texture2D(_Rongjie_tietu, uv * ST).x + 1.0
+   *   m0   = 1 - vsColor.a  (clamped above at 2)
+   *   thr  = m0 + _Rongjie;  inner = smooth01((clamp(rj - 2.01*thr) - (1-R)) / (2R-1))
+   *   thr2 = clamp(thr + _Edge_width, 0, 1); outer = smooth01((clamp(rj - 2.01*thr2) - (1-R)) / (2R-1))
+   *   rgb  = lerp(tex.rgb*_Edge_color.rgb, tex.rgb*_Main_color.rgb*vsColor.rgb, inner)
+   *   a    = outer * (tex.a * _Alpha * mask.r * _Edge_color.a)
+   *   `_add` variant: rgb *= a, out.a = 1 (One/One additive).
+   * `uv` is the particle UV after Texture Sheet Animation; each slot applies
+   * its own `_<slot>_ST` (`textureUvScale/Offset`, `maskUvScale/Offset`,
+   * `rongjieUvScale/Offset`).
+   */
+  dissolve?: {
+    /** `_Rongjie_tietu` texture file (exported as `meta.dissolve_texture`) */
+    textureFileName?: string;
+    /** `_Rongjie` threshold offset (Range 0..2, default 0) */
+    rongjie?: number;
+    /** `_Edge_width` edge band width (default 0) */
+    edgeWidth?: number;
+    /** `_Ruanying` softness (Range 0.5..1, default 0.5; shipped assets use 1) */
+    ruanying?: number;
+    /** `_Alpha` float multiplier (also mirrored to `alphe` by the decoder) */
+    alpha?: number;
+    /** `_Main_color` RGBA (rgb multiplied into the main texture) */
+    mainColor?: [number, number, number, number];
+    /** `_Edge_color` RGBA (rgb edge tint; alpha scales final alpha) */
+    edgeColor?: [number, number, number, number];
+    /** `_Rongjie_tietu_ST` tiling/offset */
+    rongjieUvScale?: [number, number];
+    rongjieUvOffset?: [number, number];
+  };
+  /** `_Rongjie_tietu` sampler wrap override (same convention as `mask02Wrap`) */
+  dissolveWrap?: 'clamp' | 'repeat';
   /**
    * 主贴图/遮罩贴图各自的采样器 wrap（来自材质 `Texture2D.m_TextureSettings`
    * `m_WrapU/V`：0=Repeat、1=Clamp；工程侧只区分 repeat/clamp）。
@@ -1124,15 +1196,16 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      *
      * **已实现**：
      *   `0 Sphere` / `2 Hemisphere`（+ obsolete 变体 `1 SphereShell` / `3 HemisphereShell`）
-     *     —— 与 `10 Circle` 合流成"**圆盘族**"：三者属性集相同（Unity 手册
-     *     *"Sphere, Hemisphere, and Circle have the same properties."*），且正交投影下
-     *     半球与整球的 `(x,y)` 分布一致 ⇒ 2D 下位置口径完全相同；**方向 = 径向**
-     *     （手册 *"a Sphere emits particles outward in all directions"*）。
+     *     —— **真 3D 球/半球**（2026-12-29 P1）：体积/壳层按三维半径 CDF 均匀采样，
+     *     保留 z 坐标并按 `m_Scale` / `shape rotX/rotY` / `nodeQuat` 投影；半球仅本地
+     *     z≥0 半空间；**方向 = 径向**（*"a Sphere emits particles outward in all directions"*）。
+     *     与 `10 Circle` 的平面 XY 圆盘不再是同一路径（旧 2D 圆盘近似已移除）。
      *   `4 Cone`（+ `7 ConeShell`）/ `8 ConeVolume`（+ `9 ConeVolumeShell`）：底面圆盘 + 轴向位移，
      *     方向发散按 Unity 2022.3 实测：`tan(dev) = tan(angle)·(ρ/ρ_max)`
      *     （ConeVolume 的 `ρ_max` 是截面半径 `R + t·tan(angle)`；旧实现写 `(ρ/R)·(angle/2)`
      *     少算了一半最大偏轴角且 ConeVolume 归一化半径用错）。
-     *   `5 Box`：盒体体积内均匀，方向 = `emitDir`（本地 +Z）。
+     *   `5 Box`：盒体体积内均匀（含 `boxZ = m_Scale.z` 深度；旧 config 无 boxZ 时保留
+     *     平面 XY 兼容路径），方向 = `emitDir`（本地 +Z）。
      *   `10 Circle`（+ `11 CircleEdge`）：圆盘，方向 = 径向（平面内）。
      *   `12 SingleSidedEdge`：线段（沿本地 X、半长 = `radius`），方向 = 本地 +Y。
      *   `15 BoxShell` / `16 BoxEdge`：盒体表面 / 12 条棱（Unity 2022.3 实测：面/棱按
@@ -1231,6 +1304,8 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      *   `u = rand()` ⇒ **面积均匀**（`th = 1` 时圆盘内单位面积粒子数相同）。
      *   Circle 的随机分支与 Cone / ConeVolume 分支**已经是同一个式子**
      *   （`ParticleAnimator.ts` 两处），故本轮"修锥形"**不需要**再统一口径。
+     *   Sphere/Hemisphere 为真 3D，按**体积** CDF `ρ = R·cbrt((1−th)³ + u·(1−(1−th)³))`
+     *   采样（th=0 为壳层、th=1 为球体体积均匀）。
      *   ⚠ 不采用 Cocos / feng3d 的线性口径（`ρ ∈ [R(1−th), R]`）：Unity 手册对该字段的
      *     表述是 "proportion of the **volume**"，对圆盘而言"体积"= 面积 ⇒ √u 更贴合字面。
      *
@@ -1243,17 +1318,32 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      * 缺省 1（兼容不带该字段的旧 config）。
      */
     radiusThickness?: number;
-    /** 方位角张角（度）：**圆盘族（0/2/10）与锥形（4/8）共用**（2026-10-16 起锥形也消费它） */
+    /** 方位角张角（度）：**球族/圆盘族（0/2/10）与锥形（4/8）共用**（2026-10-16 锥形、2026-12-29 球族） */
     arc: number;
     /**
      * Unity `ParticleSystemShapeMultiModeValue`：
      *   **0 = Random** / 1 = Loop / 2 = Ping-Pong / **3 = BurstSpread（沿弧均布）**。
-     * ★ 圆盘族（`0/2/10`）与锥形（`4/8`）**共用这一套**（2026-10-13 Circle、2026-10-16 Cone 起）：
-     *   各分支都按它分流 —— `3` ⇒ 沿弧均布（相位取本批次发射序号；圆盘族的这条支路沿用
-     *   既有实现"直接落在圆周上、不看 `radiusThickness`"，因为 `chexiang` 摩天轮靠它）、
-     *   其余（含 1/2 = Loop/PingPong，引擎按 Random 处理）⇒ 弧内随机取角。
+     * ★ 圆盘族（`0/2/10`）、球族与锥形（`4/8`）**共用这一套**（2026-10-13 Circle、
+     *   2026-10-16 Cone、2026-12-29 球族起）：
+     *   · `0` Random      ⇒ 弧内随机取角（消费一次 rng）；
+     *   · `1` Loop        ⇒ `(birthTime · arcSpeed · 360°) mod arc`（不消费 rng；
+     *                        Unity 2022.3 P1Probe 实测）；
+     *   · `2` PingPong    ⇒ 以 `2·arc` 为周期在 `[0, arc]` 往返的三角波（不消费 rng）；
+     *   · `3` BurstSpread ⇒ 按本批次发射序号沿弧均布（圆盘族沿用"直接落在圆周上、
+     *                        不看 `radiusThickness`"，因为 `chexiang` 摩天轮靠它）。
      */
     arcMode: number;
+    /**
+     * Unity `ShapeModule.arcSpeed`（缺省 1）：仅在 `arcMode = 1 Loop` / `2 PingPong`
+     * 时消费，单位为「每秒 360°」。解码器只在非 1 时输出。
+     */
+    arcSpeed?: number;
+    /**
+     * Unity `ShapeModule.arcSpread`（缺省 0）：弧上发射位置稀疏化；0 = 关闭。
+     * 解码保留；运行时当前按 0 连续处理（本工程全包为 0），构造期遇到非 0 会
+     * 显式 `console.warn`（Unity P1Probe 证明其会离散化弧上角度，属已知限制）。
+     */
+    arcSpread?: number;
     /**
      * Unity `ShapeModule.donutRadius`（prefab 本地单位）：Donut(17) 环管的**管半径**。
      * 位置 = `radial(φ)·(radius + r·cosθ) + z·(r·sinθ)`，`r ∈ [R_d·(1−th), R_d]` 按
@@ -1332,6 +1422,17 @@ export type ParticleMeshConfig = ParticleMeshBase & {
     quality: number;
     positionAmount: number;
     gain: number;
+    /**
+     * Optional decoded `NoiseModule.strength` / `positionAmount` MinMaxCurves
+     * (mode 1 Curve / 2 TwoCurves / 3 TwoConstants). Present only when the raw
+     * curve is non-constant; runtime samples them per particle over normalized
+     * lifetime (`lifeMulMix(mm, pr, mixFor(p.vmix, salt))`). Old configs omit
+     * them and keep the constant `strength` / `positionAmount` path verbatim.
+     */
+    strengthCurve?: ParticleMinMax;
+    strengthYCurve?: ParticleMinMax;
+    strengthZCurve?: ParticleMinMax;
+    positionAmountCurve?: ParticleMinMax;
 
     /* ═══════════════════════════════════════════════════════════════════════
      * ── P4（2026-10-17）：Noise 模块的其余字段 ──
@@ -1508,9 +1609,10 @@ export type ParticleMeshConfig = ParticleMeshBase & {
      *     变速轨迹仍严格按弧长分配，重复头段的零长度段不占弧长）。
      *   · 1 = **Tile** —— 沿丝带按距离平铺，重复率受材质 Tiling 控制（官方：
      *     *"Repeat the texture along the trail. To set the tiling rate, use
-     *     Material.SetTextureScale."*）。本引擎实现 `u = 累计弧长(世界单位) ×
-     *     textureUvScale.x + textureUvOffset.x`（`_Texture_ST`）；⚠️ 2D 引擎没有
-     *     Unity 的 trail material 独立材质槽，复用粒子 `_Texture` 的 Tiling/Offset。
+     *     Material.SetTextureScale."*）。本引擎实现 `u = (累计弧长 / (unitScale×37.5)) ×
+     *     textureUvScale.x + textureUvOffset.x`（`_Texture_ST`）：距离换算成 **Unity
+     *     世界单位**（37.5 设计 px / 单位，2026-12-29 修正旧实现直接用引擎世界单位
+     *     导致贴图重复 37.5 倍过密）；mask U 同步。
      *   · 2 = **DistributePerSegment** —— 整条丝带贴图只铺一次，但假设所有顶点等距
      *     （官方注释：*"Map the texture once along the entire length of the trail,
      *     assuming all vertices are evenly spaced."*）⇒ `u = 段序号 / 总段数`，
@@ -1653,6 +1755,30 @@ export type ParticleMeshConfig = ParticleMeshBase & {
     /** Trail 材质 `_UV_t`（UV/秒；`UVliudong` 系 shader 的贴图流动） */
     driftX?: number;
     driftY?: number;
+    /**
+     * Trail material second-mask (`_mask02`) / raodong layer (2026-12-29).
+     * Same semantics as the top-level fields, but applied to the trail
+     * material slot only (the trail fragment shader uses its own uniforms and
+     * its own `aMask02Uv` / `aRd` values). Absent ⇒ trail material keeps the
+     * old generic path.
+     */
+    mask02FileName?: string;
+    mask02UvScale?: [number, number];
+    mask02UvOffset?: [number, number];
+    mask02Wrap?: 'clamp' | 'repeat';
+    mask02DriftX?: number;
+    mask02DriftY?: number;
+    raodong?: {
+      uvScale?: [number, number];
+      uvOffset?: [number, number];
+      drift?: [number, number];
+      strength?: number;
+      rotater?: number;
+      maskStrength?: number;
+      quse?: number;
+      power?: number;
+      textureFileName?: string;
+    };
   } | null;
 
   /* ═══════════════════════════════════════════════════════════════════════════

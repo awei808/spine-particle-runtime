@@ -90,6 +90,14 @@ export type ParticleSceneBinding = {
   registerLayerAnchor?: (
     listener: (camX: number, camY: number) => void
   ) => (() => void) | void;
+  /**
+   * Optional global shader clock (`_Time.y` semantics, seconds, monotonic).
+   * Material UV drift (`_UV_t`, `_Mask_U/_Mask_V`, `_Rongdong_UV`, raodong
+   * rotate/drift) must use this shared clock rather than a per-system
+   * `systemTime` (which restarts when an action replay calls `restart()`).
+   * Omitted / invalid ⇒ wall-clock fallback (`performance.now()/1000`).
+   */
+  getGlobalTime?: () => number | null | undefined;
 };
 
 let binding: ParticleSceneBinding = {
@@ -102,6 +110,7 @@ let binding: ParticleSceneBinding = {
   getLayerCompensation: undefined,
   getCameraAnchor: undefined,
   registerLayerAnchor: undefined,
+  getGlobalTime: undefined,
 };
 
 export function bindParticleScene(
@@ -117,6 +126,7 @@ export function bindParticleScene(
     getLayerCompensation: partial?.getLayerCompensation,
     getCameraAnchor: partial?.getCameraAnchor,
     registerLayerAnchor: partial?.registerLayerAnchor,
+    getGlobalTime: partial?.getGlobalTime,
   };
 }
 
@@ -188,6 +198,25 @@ export const particleScene = {
       return { x: 0, y: 0 };
     }
     return { x: a.x, y: a.y };
+  },
+  /**
+   * Global shader clock in seconds (Unity `_Time.y` equivalent). Hosts may bind
+   * `getGlobalTime`; otherwise a monotonic wall clock is used so material UV
+   * drift continues across `ParticleAnimator.restart()` (systemTime resets).
+   */
+  get globalTime(): number {
+    const f = binding.getGlobalTime;
+    if (f) {
+      const v = f();
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        return v;
+      }
+    }
+    const perf =
+      typeof performance !== 'undefined' && performance
+        ? performance.now()
+        : Date.now();
+    return perf / 1000;
   },
   /** Subscribe to camera-anchor changes; no-op unsubscribe when unbound. */
   registerAnchorListener(

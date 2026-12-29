@@ -789,6 +789,29 @@ def _trail_material_fields(
         out["tint"] = list(mat["tint"])
     out.update(_texture_st_fields(main_tex, "texture"))
     out.update(_texture_st_fields(mask_tex, "mask"))
+    # Second mask (`_mask02`) and raodong layer of the trail material slot.
+    # Previously only the main material decoded these, so trail ribbons on
+    # UVliudong/Blended02/raodong materials lost their soft mask / noise UV.
+    mask02_tex = mat.get("mask02_tex")
+    if isinstance(mask02_tex, dict) and mask02_tex.get("name"):
+        out["mask02FileName"] = str(mask02_tex["name"]) + ".png"
+        out.update(_texture_st_fields(mask02_tex, "mask02"))
+        m02_wrap = (
+            str(mask02_tex.get("wrap"))
+            if mask02_tex.get("wrap") in ("repeat", "clamp")
+            else None
+        )
+        if m02_wrap is not None:
+            out["mask02Wrap"] = m02_wrap
+        mdx = float(mat.get("mask02_drift_x", 0.0) or 0.0)
+        mdy = float(mat.get("mask02_drift_y", 0.0) or 0.0)
+        if abs(mdx) > 1e-9:
+            out["mask02DriftX"] = round(mdx, 6)
+        if abs(mdy) > 1e-9:
+            out["mask02DriftY"] = round(mdy, 6)
+    trail_rd = _raodong_fields(mat)
+    if trail_rd is not None:
+        out["raodong"] = trail_rd
     if material_uv_drift_enabled(uv_drift_from_material, mat):
         dx = float(mat.get("drift_x", 0.0) or 0.0)
         dy = float(mat.get("drift_y", 0.0) or 0.0)
@@ -799,6 +822,12 @@ def _trail_material_fields(
     meta_texs: dict[str, Any] = {"trail_texture": main_tex}
     if isinstance(mask_tex, dict):
         meta_texs["trail_mask_texture"] = mask_tex
+    if isinstance(mask02_tex, dict):
+        meta_texs["trail_mask02_texture"] = mask02_tex
+    if isinstance(trail_rd, dict):
+        rd_tex = (mat.get("raodong") or {}).get("texture")
+        if isinstance(rd_tex, dict):
+            meta_texs["trail_raodong_texture"] = rd_tex
     return out, meta_texs, {
         "trail_material_name": mat.get("name"),
         "trail_material_bundle": mat.get("bundle"),
@@ -846,12 +875,35 @@ def _parse_mesh(
         return out
 
     pos3 = read_channel(0)
+    normals_raw = read_channel(1)
+    tangents_raw = read_channel(2)
     uv0 = read_channel(4)
     pos: list[float] = []
+    zs: list[float] = []
     for v in range(vc):
         if v * 3 + 1 < len(pos3):
             pos.append(pos3[v * 3])
             pos.append(pos3[v * 3 + 1])
+            zs.append(pos3[v * 3 + 2] if v * 3 + 2 < len(pos3) else 0.0)
+    has_z = any(abs(z) > 1e-7 for z in zs)
+    normals: list[float] = []
+    if len(normals_raw) >= vc * 3:
+        normals = [round(float(v), 6) for v in normals_raw[: vc * 3]]
+    tangents: list[float] = []
+    if len(tangents_raw) >= vc * 3:
+        dim_t = len(tangents_raw) // vc if vc else 0
+        for v in range(vc):
+            base = v * dim_t
+            tangents.extend(
+                [
+                    round(float(tangents_raw[base]), 6),
+                    round(float(tangents_raw[base + 1]), 6),
+                    round(float(tangents_raw[base + 2]), 6),
+                    round(float(tangents_raw[base + 3]), 6)
+                    if dim_t >= 4
+                    else 1.0,
+                ]
+            )
     ib = tt.get("m_IndexBuffer") or []
     if isinstance(ib, (bytes, bytearray, list)):
         raw_ib = bytes(ib) if isinstance(ib, (bytes, bytearray)) else bytes(i & 0xFF for i in ib)
@@ -862,13 +914,20 @@ def _parse_mesh(
     if submeshes:
         idx_count = int(submeshes[0].get("indexCount", len(indices)) or len(indices))
         indices = indices[:idx_count]
-    return {
+    mesh_out: dict[str, Any] = {
         "name": str(tt.get("m_Name") or obj.peek_name() or ""),
         "positions": [round(float(v), 7) for v in pos],
         "uv0": [round(float(v), 6) for v in uv0],
         "indices": [int(i) for i in indices],
         "scale": 1.0,
     }
+    if has_z:
+        mesh_out["positionsZ"] = [round(float(v), 7) for v in zs]
+    if normals:
+        mesh_out["normals"] = normals
+    if tangents:
+        mesh_out["tangents"] = tangents
+    return mesh_out
 
 
 def _clip_rotation_deg_per_sec(
@@ -1043,6 +1102,17 @@ def describe_particle_renderer(
     if render_mode == 1:
         out["velocityScale"] = _safe_float(psr.get("m_VelocityScale", 0.0), digits=6)
         out["lengthScale"] = _safe_float(psr.get("m_LengthScale", 0.0), digits=6)
+    # Screen-size clamp fields (Unity: fractions of viewport size, only applied
+    # for Billboard). Prefabs commonly serialize 10 / 9999 as "off"; only emit
+    # meaningful (0, 1] values so old calibrated configs stay byte-identical.
+    min_size = _safe_float(psr.get("m_MinParticleSize", 0.0), digits=6)
+    max_size = _safe_float(psr.get("m_MaxParticleSize", 0.0), digits=6)
+    if min_size is not None and 0.0 < min_size <= 1.0:
+        out["minParticleSize"] = min_size
+    if max_size is not None and 0.0 < max_size <= 1.0:
+        out["maxParticleSize"] = max_size
+    if psr.get("m_AllowRoll") is False:
+        out["allowRoll"] = False
     return out
 
 
@@ -1488,6 +1558,22 @@ def build_particle_model(
             "arcMode": int(arc.get("mode", 0) or 0),
         }
     )
+    if shape.get("enabled", False):
+        arc_speed_raw = ((arc.get("speed") or {}).get("scalar", 1.0)
+                         if isinstance(arc.get("speed"), dict) else 1.0)
+        try:
+            arc_speed_val = float(arc_speed_raw)
+        except (TypeError, ValueError):
+            arc_speed_val = 1.0
+        if math.isfinite(arc_speed_val) and abs(arc_speed_val - 1.0) > 1e-9:
+            shape_cfg["arcSpeed"] = arc_speed_val
+        arc_spread_val = 0.0
+        try:
+            arc_spread_val = float(arc.get("spread", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            arc_spread_val = 0.0
+        if math.isfinite(arc_spread_val) and abs(arc_spread_val) > 1e-9:
+            shape_cfg["arcSpread"] = arc_spread_val
     if extended:
         shape_cfg.update(
             shape_box_fields(
@@ -1555,6 +1641,25 @@ def build_particle_model(
                     (shape.get("m_Scale") or {}).get("z", 1.0)
                 )
     if shape.get("enabled", False):
+        # Emit `boxZ` for shapes that consume the full 3D ShapeModule scale:
+        # Box always (runtime uses its presence to enable 3D volume sampling
+        # instead of the legacy 2D plane), BoxShell/BoxEdge/Donut/Rectangle via
+        # the block above, and Sphere/Hemisphere/Cone/ConeVolume when m_Scale.z
+        # is non-unit.  Old configs without boxZ keep legacy 2D behavior.
+        scale_z_raw = (shape.get("m_Scale") or {}).get("z", 1.0)
+        try:
+            scale_z_val = float(scale_z_raw)
+        except (TypeError, ValueError):
+            scale_z_val = 1.0
+        if not math.isfinite(scale_z_val):
+            scale_z_val = 1.0
+        needs_z = shape_type == 5 or (
+            shape_type in (0, 1, 2, 3, 4, 7, 8, 9)
+            and abs(scale_z_val - 1.0) > 1e-9
+        )
+        if needs_z and "boxZ" not in shape_cfg:
+            shape_cfg["boxZ"] = scale_z_val
+    if shape.get("enabled", False):
         rda = float(shape.get("randomDirectionAmount", 0.0) or 0.0)
         if abs(rda) > 1e-9:
             shape_cfg["randomDirectionAmount"] = rda
@@ -1590,6 +1695,30 @@ def build_particle_model(
         "positionAmount": float((noise_m.get("positionAmount") or {}).get("scalar", 1.0)),
         "gain": 1.0,
     }
+    # Preserve non-constant Noise.strength / positionAmount curves (previously
+    # collapsed to `.scalar`, so Curve / TwoConstants became constants at t=0).
+    if noise_enabled:
+        sep_axes = bool(noise_m.get("separateAxes", False))
+        for raw_key, cfg_key, dflt_a, dflt_b in (
+            ("strength", "strengthCurve", 1.0, 1.0),
+            ("positionAmount", "positionAmountCurve", 1.0, 1.0),
+            ("strengthY", "strengthYCurve", 1.0, 1.0),
+            ("strengthZ", "strengthZCurve", 1.0, 1.0),
+        ):
+            if raw_key in ("strengthY", "strengthZ") and not sep_axes:
+                continue
+            c = noise_m.get(raw_key)
+            if not isinstance(c, dict):
+                continue
+            mode = int(c.get("minMaxState", 0) or 0)
+            has_keys = bool((c.get("maxCurve") or {}).get("m_Curve"))
+            if mode == 0 and not has_keys:
+                continue
+            noise_cfg[cfg_key] = _curve(
+                c, dflt_a, dflt_b,
+                extended=bool(noise_curve_extended),
+                min_meta=True,
+            )
     if extended and noise_enabled:
         for key in ("scrollSpeed", "sizeAmount"):
             c = noise_m.get(key)
@@ -1698,6 +1827,13 @@ def build_particle_model(
             "y": _curve(force_m.get("y") or {}, 0.0, 0.0, extended=extended),
             "space": 1 if force_m.get("inWorldSpace") else 0,
         }
+        # ForceModule.z (prefab units/s^2, local/world per `space`): emitted only
+        # when non-zero so legacy calibrated configs keep their exact key set.
+        fz = force_m.get("z")
+        if isinstance(fz, dict):
+            fz_cfg = _curve(fz, 0.0, 0.0, extended=extended)
+            if not _curve_is_zero(fz_cfg):
+                f_cfg["z"] = fz_cfg
         if force_m.get("randomizePerFrame"):
             f_cfg["randomized"] = True
         extras["force"] = f_cfg
@@ -1766,6 +1902,20 @@ def build_particle_model(
                 noise_cfg["octaveScale"] = float(noise_m.get("octaveScale", 2.0))
         if noise_m.get("separateAxes"):
             noise_cfg["separateAxes"] = True
+            # Per-axis constant strengths (only meaningful with separateAxes).
+            # Emit only when the value actually differs from `strength` so old
+            # configs and calibrated goldens keep their exact key set; the
+            # runtime falls back to `strength` when omitted.
+            for raw_key in ("strengthY", "strengthZ"):
+                raw = noise_m.get(raw_key)
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    val = float(raw.get("scalar", noise_strength))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(val) and abs(val - noise_strength) > 1e-9:
+                    noise_cfg[raw_key] = val
         # 2026-12-21 P3: NoiseModule.remapEnabled + remap/remapY/remapZ curves.
         # Prefab NoiseModule always carries a default `remap` curve (-1..1), even
         # when remapEnabled is false; only emit when enabled so calibrated
@@ -1816,6 +1966,12 @@ def build_particle_model(
         mesh = _parse_mesh(store, source_bundle, source_env, raw.get("mesh"), candidates)
         if mesh is not None:
             renderer["mesh"] = mesh
+        else:
+            _warn(
+                warnings,
+                f"particle {node_label}: renderMode=4 (Mesh) has no readable mesh; "
+                f"falling back to the default billboard quad",
+            )
 
     # Node orientation. The engine field is the node's **world** quaternion
     # (Unity `Transform.rotation`): shape sampling and local-space velocities use
@@ -1903,6 +2059,39 @@ def build_particle_model(
         "groupRotation": None,
         "renderer": renderer,
     }
+    # Fixed seed: only emit both fields when autoRandomSeed is off.  `randomSeed=0`
+    # is a legal fixed seed, so never test it for truthiness here.
+    auto_seed_raw = ps.get("autoRandomSeed", True)
+    if auto_seed_raw is False or auto_seed_raw == 0:
+        try:
+            seed_val = int(ps.get("randomSeed", 0) or 0) & 0xFFFFFFFF
+        except (TypeError, ValueError):
+            seed_val = 0
+        model["randomSeed"] = seed_val
+        model["autoRandomSeed"] = False
+    mat_dissolve = mat.get("dissolve")
+    if isinstance(mat_dissolve, dict):
+        dcfg: dict[str, Any] = {
+            "rongjie": round(float(mat_dissolve.get("rongjie", 0.0)), 6),
+            "edgeWidth": round(float(mat_dissolve.get("edge_width", 0.0)), 6),
+            "ruanying": round(float(mat_dissolve.get("ruanying", 0.5)), 6),
+            "alpha": round(float(mat_dissolve.get("alpha", 1.0)), 6),
+            "mainColor": [round(float(v), 6) for v in (mat_dissolve.get("main_color") or [1, 1, 1, 1])],
+            "edgeColor": [round(float(v), 6) for v in (mat_dissolve.get("edge_color") or [1, 1, 1, 1])],
+        }
+        d_tex = mat_dissolve.get("texture")
+        if isinstance(d_tex, dict) and d_tex.get("name"):
+            dcfg["textureFileName"] = str(d_tex["name"]) + ".png"
+        dsc = mat_dissolve.get("uv_scale") or [1.0, 1.0]
+        doff = mat_dissolve.get("uv_offset") or [0.0, 0.0]
+        if abs(float(dsc[0]) - 1.0) > 1e-9 or abs(float(dsc[1]) - 1.0) > 1e-9:
+            dcfg["rongjieUvScale"] = [round(float(dsc[0]), 6), round(float(dsc[1]), 6)]
+        if abs(float(doff[0])) > 1e-9 or abs(float(doff[1])) > 1e-9:
+            dcfg["rongjieUvOffset"] = [round(float(doff[0]), 6), round(float(doff[1]), 6)]
+        model["dissolve"] = dcfg
+        d_wrap = mat_dissolve.get("wrap")
+        if d_wrap in ("repeat", "clamp") and d_wrap != uv_cfg["wrap"]:
+            model["dissolveWrap"] = d_wrap
     # P1 optional fields: only emitted when present / non-default so older
     # configs without these Unity features stay byte-identical.
     model.update(_rotation_separate_axes_fields(rot_m, extended))
@@ -2018,13 +2207,12 @@ def build_particle_model(
         model["trail"] = trail_cfg
     if is_action_effect:
         model["autoplay"] = False
-        model["looping"] = False
-        if ps.get("looping", False):
-            _warn(
-                warnings,
-                f"action particle {node_label}: prefab loops; emitted as one-shot "
-                f"(the engine has no auto-stop for looping action FX)",
-            )
+        # Prefab MainModule.looping truth is preserved for action FX too.
+        # Action-effect host lifetime (touch.ts onActionEnd / idleSequence.ts
+        # onItemEnd -> index.ts stopActionEffects -> ParticleAnimator
+        # .stopEmitting()) stops further emission when the action ends, while
+        # looping=true systems repeat during the action (Unity semantics).
+        model["looping"] = bool(ps.get("looping", True))
     elif not bool(ps.get("looping", True)):
         # Unity MainModule.looping truth for every particle system, not only
         # action FX.  The runtime defaults to looping=true when the key is
@@ -2063,6 +2251,9 @@ def build_particle_model(
         "raodong_texture": (mat.get("raodong") or {}).get("texture")
         if isinstance(mat.get("raodong"), dict)
         else None,
+        "dissolve_texture": (mat.get("dissolve") or {}).get("texture")
+        if isinstance(mat.get("dissolve"), dict)
+        else None,
         "source_bundle": source_bundle,
         "material_name": mat.get("name"),
         "material_bundle": mat.get("bundle"),
@@ -2076,6 +2267,7 @@ def build_particle_model(
         "dfs": raw.get("dfs", 0),
         "ui_x": raw.get("ui_x", 0.0),
         "ui_y": raw.get("ui_y", 0.0),
+        "ui_wz": raw.get("ui_wz", 0.0),
         "local_zdeg": raw.get("local_zdeg", 0.0),
         "world_zdeg": world_zdeg,
         "path": raw.get("path", ""),

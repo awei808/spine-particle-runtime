@@ -485,5 +485,595 @@ class LoopingAndShapeRotationTest(unittest.TestCase):
         self.assertNotIn("rotY", shape)
 
 
+
+class ParticleBatch20261229DecoderTest(unittest.TestCase):
+    """randomSeed/ui_wz/noise curves/dissolve/trail mask02+raodong (2026-12-29)."""
+
+    def _raw(self, **ps_over):
+        ps = {
+            "scalingMode": 0,
+            "lengthInSec": 1.0,
+            "InitialModule": {
+                "maxNumParticles": 4,
+                "startLifetime": {"minMaxState": 0, "scalar": 1.0},
+                "startSpeed": {"minMaxState": 0, "scalar": 0.0},
+                "startSize": {"minMaxState": 0, "scalar": 1.0},
+                "startColor": {
+                    "minMaxState": 0,
+                    "maxColor": {"r": 1, "g": 1, "b": 1, "a": 1},
+                },
+            },
+            "EmissionModule": {
+                "enabled": True,
+                "rateOverTime": {"minMaxState": 0, "scalar": 0.0},
+            },
+        }
+        ps.update(ps_over)
+        return {
+            "node_name": "p",
+            "ui_x": 1.0,
+            "ui_y": 2.0,
+            "ui_wz": 3.25,
+            "lq": (0, 0, 0, 1),
+            "wq": (0, 0, 0, 1),
+            "scale": 1.0,
+            "local_scale": [1.0, 1.0, 1.0],
+            "ps": ps,
+            "renderer": {"m_RenderMode": 0},
+            "materials": [{"m_FileID": 0, "m_PathID": 1}],
+        }
+
+    def _mat(self, **over):
+        mat = {
+            "name": "m",
+            "main_tex": {"name": "T"},
+            "mask_tex": None,
+            "additive": False,
+            "alphe": 1.0,
+            "drift_x": 0.0,
+            "drift_y": 0.0,
+            "uv_t_declared": False,
+            "tint": None,
+        }
+        mat.update(over)
+        return mat
+
+    def _build(self, raw, mat=None, **kw):
+        with mock.patch(
+            "spine_particle_decoder.particle.describe_material",
+            return_value=mat or self._mat(),
+        ):
+            return build_particle_model(mock.Mock(), raw, [], **kw)
+
+    def test_random_seed_only_emitted_when_auto_random_seed_false(self):
+        built = self._build(self._raw(autoRandomSeed=False, randomSeed=0))
+        model = built["model"]
+        self.assertEqual(model["randomSeed"], 0)
+        self.assertIs(model["autoRandomSeed"], False)
+        # autoRandomSeed true / missing => legacy config shape (no fields).
+        for ps_over in (
+            {"autoRandomSeed": True, "randomSeed": 123},
+            {"randomSeed": 123},
+        ):
+            model = self._build(self._raw(**ps_over))["model"]
+            self.assertNotIn("randomSeed", model)
+            self.assertNotIn("autoRandomSeed", model)
+        model = self._build(
+            self._raw(autoRandomSeed=False, randomSeed=305419896)
+        )["model"]
+        self.assertEqual(model["randomSeed"], 305419896)
+
+    def test_meta_preserves_ui_wz(self):
+        built = self._build(self._raw())
+        self.assertEqual(built["meta"]["ui_wz"], 3.25)
+        raw = self._raw()
+        raw.pop("ui_wz")
+        built = self._build(raw)
+        self.assertEqual(built["meta"]["ui_wz"], 0.0)
+
+    def test_noise_strength_and_position_amount_curves_decoded(self):
+        noise = {
+            "enabled": True,
+            "strength": {
+                "minMaxState": 1,
+                "scalar": 2.0,
+                "minScalar": 1.0,
+                "maxCurve": {
+                    "m_Curve": [
+                        {"time": 0.0, "value": 0.5, "inSlope": 0.0, "outSlope": 0.0},
+                        {"time": 1.0, "value": 1.0, "inSlope": 0.0, "outSlope": 0.0},
+                    ],
+                    "m_PreInfinity": 2,
+                    "m_PostInfinity": 2,
+                },
+            },
+            "frequency": 0.5,
+            "positionAmount": {
+                "minMaxState": 3,
+                "scalar": 3.0,
+                "minScalar": 1.0,
+            },
+        }
+        model = self._build(self._raw(NoiseModule=noise))["model"]
+        nc = model["noise"]
+        self.assertEqual(nc["strengthCurve"]["mode"], 1)
+        self.assertEqual(nc["strengthCurve"]["a"], 2.0)
+        self.assertEqual(nc["strengthCurve"]["keysA"], [[0.0, 0.5], [1.0, 1.0]])
+        self.assertEqual(nc["positionAmountCurve"]["mode"], 3)
+        self.assertEqual(nc["positionAmountCurve"]["a"], 3.0)
+        self.assertEqual(nc["positionAmountCurve"]["b"], 1.0)
+        # Constant strength / positionAmount keep old shape (no curve fields).
+        const_noise = {
+            "enabled": True,
+            "strength": {"minMaxState": 0, "scalar": 0.4},
+            "frequency": 0.5,
+            "positionAmount": {"minMaxState": 0, "scalar": 1.0},
+        }
+        nc2 = self._build(self._raw(NoiseModule=const_noise))["model"]["noise"]
+        self.assertNotIn("strengthCurve", nc2)
+        self.assertNotIn("positionAmountCurve", nc2)
+
+    def test_dissolve_material_and_model_decoded(self):
+        dissolve = {
+            "texture": {"name": "FX_Rongjie", "bundle": "x.ab", "pid": 9},
+            "rongjie": 0.1,
+            "edge_width": -0.08,
+            "ruanying": 1.0,
+            "alpha": 0.9,
+            "main_color": [2.0, 2.0, 2.0, 1.0],
+            "edge_color": [4.7, 3.6, 7.1, 0.8],
+            "uv_scale": [0.5, 0.5],
+            "uv_offset": [0.0, 0.0],
+        }
+        mat = self._mat(
+            dissolve=dissolve,
+            main_tex={"name": "FX_cf_hudie03"},
+        )
+        built = self._build(self._raw(), mat)
+        model = built["model"]
+        d = model["dissolve"]
+        self.assertEqual(d["textureFileName"], "FX_Rongjie.png")
+        self.assertAlmostEqual(d["rongjie"], 0.1)
+        self.assertAlmostEqual(d["edgeWidth"], -0.08)
+        self.assertAlmostEqual(d["ruanying"], 1.0)
+        self.assertAlmostEqual(d["alpha"], 0.9)
+        self.assertEqual(d["mainColor"], [2.0, 2.0, 2.0, 1.0])
+        self.assertEqual(d["edgeColor"], [4.7, 3.6, 7.1, 0.8])
+        self.assertEqual(d["rongjieUvScale"], [0.5, 0.5])
+        self.assertEqual(built["meta"]["dissolve_texture"]["name"], "FX_Rongjie")
+        # Absent dissolve keeps model byte-shape.
+        self.assertNotIn("dissolve", self._build(self._raw())["model"])
+
+    def test_dissolve_cfg_helper_and_legacy_ex_tint(self):
+        from spine_particle_decoder.material import _dissolve_cfg
+
+        shader = {
+            "name": "FX_qqc/FX_rongjie_ruanbian",
+            "properties": [
+                "_Rongjie", "_Edge_width", "_Ruanying", "_Alpha",
+                "_Main_color", "_Edge_color",
+            ],
+            "props": [],
+        }
+        cfg = _dissolve_cfg(
+            shader,
+            {"_Rongjie": 0.25, "_Edge_width": -0.1, "_Ruanying": 1.0, "_Alpha": 0.75},
+            {
+                "_Main_color": {"r": 2, "g": 2, "b": 2, "a": 1},
+                "_Edge_color": {"r": 1, "g": 2, "b": 3, "a": 0.5},
+            },
+            {"_Rongjie_tietu": {"name": "noise", "scale": [0.5, 0.25], "offset": [0.1, 0.2], "wrap": "repeat"}},
+        )
+        self.assertIsNotNone(cfg)
+        self.assertAlmostEqual(cfg["rongjie"], 0.25)
+        self.assertAlmostEqual(cfg["edge_width"], -0.1)
+        self.assertAlmostEqual(cfg["ruanying"], 1.0)
+        self.assertAlmostEqual(cfg["alpha"], 0.75)
+        self.assertEqual(cfg["uv_scale"], [0.5, 0.25])
+        self.assertEqual(cfg["uv_offset"], [0.1, 0.2])
+        self.assertEqual(cfg["wrap"], "repeat")
+        self.assertIsNone(
+            _dissolve_cfg({"name": "FX_qqc/UVliudong", "properties": []}, {}, {}, {})
+        )
+
+        # Legacy Alpha Blended Ex must keep its `_TintColor` (previously None).
+        ex_shader = {
+            "name": "Legacy Shaders/Particles/Alpha Blended Ex",
+            "properties": ["_MainTex", "_TintColor"],
+            "props": [],
+        }
+        tint, note = material_mod._material_tint(
+            ex_shader,
+            {"_TintColor": {"r": 0.6792456, "g": 0.6792456, "b": 0.6792456, "a": 0.5019608}},
+            {},
+        )
+        self.assertIsNone(note)
+        self.assertAlmostEqual(tint[0], 1.358491, places=5)
+        self.assertAlmostEqual(tint[3], 1.0039216, places=5)
+
+    def test_noise_separate_axes_constants_and_yz_curves(self):
+        raw_strength = {
+            "minMaxState": 0,
+            "scalar": 2.0,
+        }
+        noise = {
+            "enabled": True,
+            "strength": raw_strength,
+            "strengthY": {"minMaxState": 0, "scalar": 0.0},
+            "strengthZ": {"minMaxState": 0, "scalar": 3.0},
+            "frequency": 0.5,
+            "positionAmount": {"minMaxState": 0, "scalar": 1.0},
+            "separateAxes": True,
+        }
+        nc = self._build(self._raw(NoiseModule=noise))["model"]["noise"]
+        self.assertTrue(nc["separateAxes"])
+        self.assertEqual(nc["strengthY"], 0.0)
+        self.assertEqual(nc["strengthZ"], 3.0)
+        # Equal Y/Z constants stay omitted (runtime falls back to strength).
+        same = dict(noise)
+        same["strengthY"] = {"minMaxState": 0, "scalar": 2.0}
+        same["strengthZ"] = {"minMaxState": 0, "scalar": 2.0}
+        nc_same = self._build(self._raw(NoiseModule=same))["model"]["noise"]
+        self.assertNotIn("strengthY", nc_same)
+        self.assertNotIn("strengthZ", nc_same)
+        # separateAxes=false ignores strengthY/Z constants and curves.
+        off = dict(noise)
+        off["separateAxes"] = False
+        off["strengthY"] = {
+            "minMaxState": 1,
+            "scalar": 1.0,
+            "maxCurve": {
+                "m_Curve": [
+                    {"time": 0.0, "value": 1.0, "inSlope": 0.0, "outSlope": 0.0},
+                    {"time": 1.0, "value": 1.0, "inSlope": 0.0, "outSlope": 0.0},
+                ],
+                "m_PreInfinity": 2,
+                "m_PostInfinity": 2,
+            },
+        }
+        nc_off = self._build(self._raw(NoiseModule=off))["model"]["noise"]
+        self.assertNotIn("separateAxes", nc_off)
+        self.assertNotIn("strengthY", nc_off)
+        self.assertNotIn("strengthYCurve", nc_off)
+        # separateAxes=true keeps Y/Z curves even without strengthCurve.
+        yz = {
+            "enabled": True,
+            "strength": {"minMaxState": 0, "scalar": 1.0},
+            "strengthY": {
+                "minMaxState": 1,
+                "scalar": 1.0,
+                "maxCurve": {
+                    "m_Curve": [
+                        {"time": 0.0, "value": 0.0, "inSlope": 0.0, "outSlope": 0.0},
+                        {"time": 1.0, "value": 1.0, "inSlope": 0.0, "outSlope": 0.0},
+                    ],
+                    "m_PreInfinity": 2,
+                    "m_PostInfinity": 2,
+                },
+            },
+            "strengthZ": {"minMaxState": 0, "scalar": 0.5},
+            "frequency": 0.5,
+            "positionAmount": {"minMaxState": 0, "scalar": 1.0},
+            "separateAxes": True,
+        }
+        nc_yz = self._build(self._raw(NoiseModule=yz))["model"]["noise"]
+        self.assertEqual(nc_yz["strengthYCurve"]["mode"], 1)
+        self.assertEqual(nc_yz["strengthYCurve"]["keysA"], [[0.0, 0.0], [1.0, 1.0]])
+        self.assertEqual(nc_yz["strengthZ"], 0.5)
+
+    def test_dissolve_texture_wrap_decoded(self):
+        dissolve = {
+            "texture": {
+                "name": "FX_ZC_Noise01",
+                "scale": [0.5, 0.5],
+                "offset": [0.0, 0.0],
+                "wrap": "repeat",
+            },
+            "rongjie": 0.0,
+            "edge_width": -0.08,
+            "ruanying": 1.0,
+            "alpha": 1.0,
+            "main_color": [2, 2, 2, 1],
+            "edge_color": [1, 1, 1, 1],
+            "uv_scale": [0.5, 0.5],
+            "uv_offset": [0.0, 0.0],
+            "wrap": "repeat",
+        }
+        mat = self._mat(dissolve=dissolve)
+        raw = self._raw()
+        raw["uv"] = {"wrap": "clamp"}
+        built = self._build(raw, mat)
+        self.assertEqual(built["model"]["dissolveWrap"], "repeat")
+        # No explicit wrap override => runtime falls back to legacy uv.wrap.
+        dissolve2 = dict(dissolve)
+        dissolve2["wrap"] = None
+        built2 = self._build(raw, self._mat(dissolve=dissolve2))
+        self.assertNotIn("dissolveWrap", built2["model"])
+
+    def test_trail_material_mask02_and_raodong_fields(self):
+        mat = self._mat(
+            main_tex={"name": "FX_by_trail09_a", "scale": [1.0, 1.0], "offset": [0, 0]},
+            mask_tex={"name": "FX_mask", "scale": [1.0, 1.0], "offset": [0, 0]},
+            mask02_tex={
+                "name": "FX_noise02",
+                "scale": [0.5, 3.0],
+                "offset": [0.25, -0.5],
+                "wrap": "repeat",
+            },
+            mask02_drift_x=-1.0,
+            mask02_drift_y=0.25,
+            raodong={
+                "texture": {"name": "FX_rd", "bundle": "x.ab", "pid": 7},
+                "uv_scale": [0.2, 1.3],
+                "uv_offset": [0.0, 0.0],
+                "drift": [0.0, -0.03],
+                "strength": 0.1,
+                "rotater": 0.5,
+                "mask_strength": 1.0,
+                "quse": 0.0,
+                "power": 1.0,
+                "texture_is_main": False,
+            },
+            additive=True,
+        )
+        fields, meta_tex, _meta_info = _trail_material_fields(mat, True)
+        self.assertEqual(fields["mask02FileName"], "FX_noise02.png")
+        self.assertEqual(fields["mask02UvScale"], [0.5, 3.0])
+        self.assertEqual(fields["mask02UvOffset"], [0.25, -0.5])
+        self.assertEqual(fields["mask02Wrap"], "repeat")
+        self.assertAlmostEqual(fields["mask02DriftX"], -1.0)
+        self.assertAlmostEqual(fields["mask02DriftY"], 0.25)
+        self.assertEqual(fields["raodong"]["textureFileName"], "FX_rd.png")
+        self.assertAlmostEqual(fields["raodong"]["drift"][1], -0.03)
+        self.assertEqual(meta_tex["trail_mask02_texture"]["name"], "FX_noise02")
+        self.assertEqual(meta_tex["trail_raodong_texture"]["name"], "FX_rd")
+
+
+class ParticleP1GeometryRenderDecoderTest(unittest.TestCase):
+    """P1 geometry/render decode fields (2026-12-29)."""
+
+    def _raw(self, **ps_over):
+        ps = {
+            "scalingMode": 0,
+            "lengthInSec": 1.0,
+            "InitialModule": {
+                "enabled": True,
+                "maxNumParticles": 4,
+                "startLifetime": {"minMaxState": 0, "scalar": 1.0},
+                "startSpeed": {"minMaxState": 0, "scalar": 0.0},
+                "startSize": {"minMaxState": 0, "scalar": 1.0},
+                "startColor": {
+                    "minMaxState": 0,
+                    "maxColor": {"r": 1, "g": 1, "b": 1, "a": 1},
+                },
+            },
+            "EmissionModule": {
+                "enabled": True,
+                "rateOverTime": {"minMaxState": 0, "scalar": 0.0},
+            },
+        }
+        ps.update(ps_over)
+        return {
+            "node_name": "p",
+            "ui_x": 0.0,
+            "ui_y": 0.0,
+            "ui_wz": 0.0,
+            "lq": (0, 0, 0, 1),
+            "wq": (0, 0, 0, 1),
+            "scale": 1.0,
+            "local_scale": [1.0, 1.0, 1.0],
+            "ps": ps,
+            "renderer": {"m_RenderMode": 0},
+            "materials": [{"m_FileID": 0, "m_PathID": 1}],
+        }
+
+    def _mat(self, **over):
+        mat = {
+            "name": "m",
+            "main_tex": {"name": "T"},
+            "mask_tex": None,
+            "additive": False,
+            "alphe": 1.0,
+            "drift_x": 0.0,
+            "drift_y": 0.0,
+            "uv_t_declared": False,
+            "tint": None,
+        }
+        mat.update(over)
+        return mat
+
+    def _build(self, raw, mat=None, **kw):
+        warnings = []
+        with mock.patch(
+            "spine_particle_decoder.particle.describe_material",
+            return_value=mat or self._mat(),
+        ):
+            return build_particle_model(
+                mock.Mock(), raw, [], warnings=warnings, **kw
+            ), warnings
+
+    def test_force_z_decoded_only_when_nonzero(self):
+        force = {
+            "enabled": True,
+            "x": {"minMaxState": 0, "scalar": 0.0},
+            "y": {"minMaxState": 0, "scalar": 0.0},
+            "z": {"minMaxState": 3, "scalar": 2.0, "minScalar": 0.8},
+        }
+        model = self._build(self._raw(ForceModule=force))[0]["model"]
+        fz = model["force"]["z"]
+        self.assertEqual(fz["mode"], 3)
+        self.assertAlmostEqual(fz["a"], 2.0)
+        self.assertAlmostEqual(fz["b"], 0.8)
+        # zero z / disabled module keep legacy key set
+        zero = dict(force, z={"minMaxState": 0, "scalar": 0.0})
+        self.assertNotIn(
+            "z", self._build(self._raw(ForceModule=zero))[0]["model"]["force"]
+        )
+        disabled = dict(force, enabled=False)
+        self.assertNotIn(
+            "force", self._build(self._raw(ForceModule=disabled))[0]["model"]
+        )
+
+    def test_box_boxz_emitted_and_other_shapes_when_nonunit(self):
+        def shape(**over):
+            sh = {
+                "enabled": True,
+                "type": 5,
+                "m_Scale": {"x": 10.0, "y": 2.0, "z": 0.5},
+            }
+            sh.update(over)
+            return self._build(self._raw(ShapeModule=sh))[0]["model"]["shape"]
+
+        # Box(5) always emits boxZ (runtime uses its presence for 3D volume)
+        self.assertAlmostEqual(shape()["boxZ"], 0.5)
+        self.assertAlmostEqual(shape(m_Scale={"x": 10.0, "y": 2.0})["boxZ"], 1.0)
+        # Sphere/Cone emit boxZ only when m_Scale.z != 1; Circle is flat.
+        self.assertNotIn(
+            "boxZ",
+            shape(type=0, m_Scale={"x": 2.0, "y": 2.0, "z": 1.0}),
+        )
+        self.assertAlmostEqual(
+            shape(type=0, m_Scale={"x": 2.0, "y": 2.0, "z": 3.0})["boxZ"], 3.0
+        )
+        self.assertAlmostEqual(
+            shape(type=4, m_Scale={"x": 1.0, "y": 1.0, "z": 2.5})["boxZ"], 2.5
+        )
+        self.assertNotIn(
+            "boxZ",
+            shape(type=10, m_Scale={"x": 1.0, "y": 1.0, "z": 2.5}),
+        )
+
+    def test_renderer_min_max_allow_roll_decoded(self):
+        from spine_particle_decoder.particle import describe_particle_renderer
+
+        psr = {
+            "m_RenderMode": 0,
+            "m_RenderAlignment": 2,
+            "m_Pivot": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "m_SortingFudge": -1.0,
+            "m_Flip": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "m_MinParticleSize": 0.1,
+            "m_MaxParticleSize": 0.5,
+            "m_AllowRoll": False,
+        }
+        rd = describe_particle_renderer(psr)
+        self.assertAlmostEqual(rd["minParticleSize"], 0.1)
+        self.assertAlmostEqual(rd["maxParticleSize"], 0.5)
+        self.assertIs(rd["allowRoll"], False)
+        # prefab defaults 0 / 10 / 9999 / true stay omitted (byte-identical)
+        default = dict(
+            psr,
+            m_MinParticleSize=0.0,
+            m_MaxParticleSize=10.0,
+            m_AllowRoll=True,
+        )
+        rd2 = describe_particle_renderer(default)
+        self.assertNotIn("minParticleSize", rd2)
+        self.assertNotIn("maxParticleSize", rd2)
+        self.assertNotIn("allowRoll", rd2)
+        rd3 = describe_particle_renderer(dict(default, m_MaxParticleSize=9999.0))
+        self.assertNotIn("maxParticleSize", rd3)
+
+    def test_render_mode4_without_mesh_warns(self):
+        raw = self._raw()
+        raw["psr"] = {"m_RenderMode": 4}
+        raw["mesh"] = None
+        model, warnings = self._build(raw)
+        self.assertEqual(model["model"]["renderer"]["renderMode"], 4)
+        self.assertNotIn("mesh", model["model"]["renderer"])
+        self.assertTrue(any("renderMode=4" in w and "mesh" in w for w in warnings))
+
+    def test_mesh_3d_z_normals_tangents_decoded(self):
+        from spine_particle_decoder import particle as particle_mod
+        from spine_particle_decoder.particle import _parse_mesh
+
+        verts = [
+            (0.0, 0.0, 0.1, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+            (1.0, 0.0, 0.2, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0),
+            (1.0, 1.0, -0.3, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0),
+        ]
+        import struct
+
+        data = bytearray()
+        for v in verts:
+            # stride 48: pos xyz @0, normal xyz @12, tangent xyzw @24, uv @40
+            data.extend(struct.pack("<3f", v[0], v[1], v[2]))
+            data.extend(struct.pack("<3f", v[3], v[4], v[5]))
+            data.extend(struct.pack("<4f", v[6], v[7], v[8], v[9]))
+            data.extend(struct.pack("<2f", v[10], v[11]))
+        tt = {
+            "m_Name": "wing",
+            "m_VertexData": {
+                "m_VertexCount": 3,
+                "m_DataSize": bytes(data),
+                "m_Channels": [
+                    {"stream": 0, "offset": 0, "dimension": 3},
+                    {"stream": 0, "offset": 12, "dimension": 3},
+                    {"stream": 0, "offset": 24, "dimension": 4},
+                    {"stream": 0, "offset": 40, "dimension": 2},
+                    {"stream": 0, "offset": 40, "dimension": 2},
+                ],
+            },
+            "m_IndexBuffer": struct.pack("<3H", 0, 1, 2),
+            "m_SubMeshes": [{"indexCount": 3}],
+        }
+        obj = mock.Mock()
+        obj.type.name = "Mesh"
+        obj.peek_name.return_value = "wing"
+        with mock.patch.object(
+            particle_mod, "resolve_pptr", return_value=(obj, "x.ab", object())
+        ), mock.patch.object(particle_mod, "read_typetree", return_value=tt):
+            mesh = _parse_mesh(
+                mock.Mock(), "x.ab", object(), {"fid": 0, "pid": 1}, []
+            )
+        self.assertIsNotNone(mesh)
+        self.assertEqual(mesh["name"], "wing")
+        self.assertEqual(mesh["positions"], [0.0, 0.0, 1.0, 0.0, 1.0, 1.0])
+        self.assertEqual(mesh["positionsZ"], [0.1, 0.2, -0.3])
+        self.assertEqual(len(mesh["normals"]), 9)
+        self.assertEqual(mesh["normals"][0:3], [0.0, 0.0, 1.0])
+        self.assertEqual(len(mesh["tangents"]), 12)
+        self.assertEqual(mesh["tangents"][0:4], [1.0, 0.0, 0.0, 1.0])
+        self.assertEqual(mesh["uv0"], [0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+        self.assertEqual(mesh["indices"], [0, 1, 2])
+
+    def test_arc_speed_spread_and_fractional_cycles(self):
+        shape = {
+            "enabled": True,
+            "type": 10,
+            "arc": {"value": 180.0, "mode": 2, "spread": 0.25,
+                    "speed": {"scalar": 0.5}},
+            "radius": {"value": 1.0},
+        }
+        model = self._build(
+            self._raw(ShapeModule=shape, UVModule={
+                "enabled": True, "tilesX": 1, "tilesY": 2, "cycles": 0.5,
+                "timeMode": 0, "frameOverTime": {"minMaxState": 0, "scalar": 0.0},
+            })
+        )[0]["model"]
+        sh = model["shape"]
+        self.assertEqual(sh["arcMode"], 2)
+        self.assertAlmostEqual(sh["arcSpeed"], 0.5)
+        self.assertAlmostEqual(sh["arcSpread"], 0.25)
+        self.assertAlmostEqual(model["uv"]["cycles"], 0.5)
+        # defaults stay omitted
+        shape2 = dict(shape, arc={"value": 180.0, "mode": 0, "spread": 0.0,
+                                  "speed": {"scalar": 1.0}})
+        sh2 = self._build(self._raw(ShapeModule=shape2))[0]["model"]["shape"]
+        self.assertNotIn("arcSpeed", sh2)
+        self.assertNotIn("arcSpread", sh2)
+
+    def test_action_looping_true_preserved_without_warning(self):
+        raw = self._raw(looping=True)
+        built, warnings = self._build(raw, is_action_effect=True)
+        model = built["model"]
+        self.assertIs(model["looping"], True)
+        self.assertIs(model["autoplay"], False)
+        self.assertFalse(any("prefab loops" in w for w in warnings))
+        raw_false = self._raw(looping=False)
+        built2, _ = self._build(raw_false, is_action_effect=True)
+        self.assertIs(built2["model"]["looping"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

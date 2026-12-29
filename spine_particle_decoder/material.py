@@ -103,7 +103,10 @@ SHADER_COLOR_SEMANTICS: dict[str, dict[str, Any] | None] = {
     # no colour property at all
     "Mobile/Particles/Additive": None,
     "Mobile/Particles/Alpha Blended": None,
-    "Legacy Shaders/Particles/Alpha Blended Ex": None,
+    # Alpha Blended Ex is a Legacy variant that still evaluates `_TintColor`
+    # exactly like Alpha Blended (verified from its compiled program), so its
+    # saved `_TintColor` must not be dropped (10 non-neutral particles / 9 skins).
+    "Legacy Shaders/Particles/Alpha Blended Ex": _TINT2,
 }
 
 
@@ -484,6 +487,75 @@ def _material_tint(
     return tint, note
 
 
+
+_DISSOLVE_SHADERS = ("FX_qqc/FX_rongjie_ruanbian", "FX_qqc/FX_rongjie_ruanbian_add")
+_RONJIE_TEX_KEY = "_Rongjie_tietu"
+
+
+def _dissolve_cfg(
+    shader: dict[str, Any],
+    floats: dict[str, float],
+    colors: dict[str, dict[str, float]],
+    textures: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Decode `FX_qqc/FX_rongjie_ruanbian(_add)` dissolve shader parameters.
+
+    The compiled fragment program (work/audit/shaders_glsl/0029_* and 0006_*)
+    samples `_Rongjie_tietu.x`, thresholds it against
+    `(1 - vertexColor.a) + _Rongjie` / `+ _Edge_width`, softens by `_Ruanying`,
+    lerps `_Main_color` vs `_Edge_color`, and multiplies alpha by `_Alpha`,
+    `_mask_1.x` and `_Edge_color.a`.  Only emitted for the two shader names so
+    other materials stay byte-identical.
+    """
+    name = str(shader.get("name") or "")
+    if name not in _DISSOLVE_SHADERS:
+        return None
+    tex = textures.get(_RONJIE_TEX_KEY)
+    if not isinstance(tex, dict) or not tex.get("name"):
+        tex = None
+
+    def _f(key: str, default: float) -> float:
+        try:
+            return float(floats.get(key, _shader_default_float(shader, key, default)))
+        except (TypeError, ValueError):
+            return float(default)
+
+    def _c(key: str) -> list[float]:
+        base = _color_list(colors.get(key)) or _shader_default_color(
+            shader.get("props") or [], key
+        ) or [1.0, 1.0, 1.0, 1.0]
+        return [round(float(v), 6) for v in base]
+
+    sc = tex.get("scale") if isinstance(tex, dict) else None
+    off = tex.get("offset") if isinstance(tex, dict) else None
+    try:
+        sx = float(sc[0]) if sc else 1.0
+        sy = float(sc[1]) if sc else 1.0
+    except (TypeError, ValueError, IndexError):
+        sx, sy = 1.0, 1.0
+    try:
+        ox = float(off[0]) if off else 0.0
+        oy = float(off[1]) if off else 0.0
+    except (TypeError, ValueError, IndexError):
+        ox, oy = 0.0, 0.0
+    out: dict[str, Any] = {
+        "texture": tex,
+        "rongjie": _f("_Rongjie", 0.0),
+        "edge_width": _f("_Edge_width", 0.0),
+        "ruanying": _f("_Ruanying", 0.5),
+        "alpha": _f("_Alpha", 1.0),
+        "main_color": _c("_Main_color"),
+        "edge_color": _c("_Edge_color"),
+        "uv_scale": [round(sx, 6), round(sy, 6)],
+        "uv_offset": [round(ox, 6), round(oy, 6)],
+        "wrap": (
+            str(tex.get("wrap"))
+            if isinstance(tex, dict) and tex.get("wrap") in ("repeat", "clamp")
+            else None
+        ),
+    }
+    return out
+
 def describe_material(
     store: BundleStore,
     material_bundle_rel: str,
@@ -575,6 +647,7 @@ def describe_material(
             mask02_drift_x = 0.0
             mask02_drift_y = 0.0
     raodong = _raodong_cfg(shader, floats, colors, textures, main_tex)
+    dissolve = _dissolve_cfg(shader, floats, colors, textures)
     uv_t = colors.get("_UV_t") or {}
     alphe = _material_alphe(shader, floats)
     tint: list[float] | None = None
@@ -612,4 +685,5 @@ def describe_material(
         "color_value": _color_list(colors.get(color_key)) if color_key else None,
         "distortion": bool(shader.get("distortion")),
         "raodong": raodong,
+        "dissolve": dissolve,
     }

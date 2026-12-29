@@ -128,6 +128,8 @@ type SubEmitterSlot = {
   pendingDt: number | null;
   /** 触发本槽的父粒子：Unity 子发射器跟随父粒子位置（World 子粒子在路径上留下拖尾）。 */
   parent: Particle | null;
+  /** Parent particle left the simulation: stop emitting after the trigger frame. */
+  parentDead: boolean;
 };
 
 type SubEmitterPool = {
@@ -201,7 +203,13 @@ function writeTrailVert(
   cb: number,
   ca: number,
   rds?: Float32Array | null,
-  rdw = 0
+  rdw = 0,
+  m02s?: Float32Array | null,
+  m02u = 0,
+  m02v = 0,
+  da?: Float32Array | null,
+  daU = 0,
+  daV = 0
 ): void {
   const o3 = n * 3;
   const o2 = n * 2;
@@ -226,6 +234,14 @@ function writeTrailVert(
     rds[o4 + 2] = rdw;
     rds[o4 + 3] = 0;
   }
+  if (m02s) {
+    m02s[o2] = m02u;
+    m02s[o2 + 1] = m02v;
+  }
+  if (da) {
+    da[o2] = daU;
+    da[o2 + 1] = daV;
+  }
 }
 
 /**
@@ -238,9 +254,17 @@ function writeTrailVert(
  */
 const NOISE_EPS = 0.01;
 
-/** 预热步长 / 时间上限（见 prewarm()） */
+/** 预热步长与时长/步数上限（Unity prewarm：按 lengthInSec 预演，恶意/异常值防卡死） */
 const PREWARM_DT = 1 / 60;
-const PREWARM_MAX_SEC = 30;
+const PREWARM_MAX_SEC = 120;
+const PREWARM_MAX_STEPS = Math.ceil(PREWARM_MAX_SEC / PREWARM_DT);
+/**
+ * Design pixels per Unity world unit (UI form truth, 2026-12-27): 750 /
+ * (2 × UICamera.orthographicSize 10) = 37.5. Used to convert the engine's
+ * world-space trail distance back to Unity world units for UV tiling/static
+ * (`u = dist_unity * ST.x + offset`), because engine world = design px × unitScale.
+ */
+const DESIGN_PX_PER_UNITY_WORLD_UNIT = 37.5;
 
 /**
  * `_mask` **空槽**的替身：1×1 白图。
@@ -1370,6 +1394,11 @@ const MIX_ROT_Y = 30;
 const MIX_TRAIL_COLOR = 31;
 /** VelocityModule.speedModifier 的 TwoCurves/TwoConstants 逐粒子系数 */
 const MIX_VEL_SPEED_MOD = 32;
+/** Noise strength / positionAmount curve random coefficients (2026-12-29) */
+const MIX_NOISE_STRENGTH = 33;
+const MIX_NOISE_STRENGTH_Y = 34;
+const MIX_NOISE_STRENGTH_Z = 35;
+const MIX_NOISE_POSITION = 36;
 
 /** 由 `p.vmix`（salt=0 原样返回）派生的逐属性独立随机系数，返回 `[0,1)` */
 function mixFor(vmix: number, salt: number): number {
@@ -1381,6 +1410,122 @@ function mixFor(vmix: number, salt: number): number {
   x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
   x ^= x >>> 16;
   return (x >>> 0) / 4294967296;
+}
+
+/** Deterministic system-level random coefficient derived from the system seed
+ *  (does NOT advance the particle RNG stream). Same seed ⇒ same value. */
+function mixForSeed(seed: number, salt: number): number {
+  let x = (seed | 0) ^ Math.imul(salt, 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
+  x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+  x ^= x >>> 16;
+  return (x >>> 0) / 4294967296;
+}
+
+/**
+ * Unity Euler Z→X→Y (matrix Ry(ry)·Rx(rx)·Rz(rz), standard right-handed
+ * math) as a row-major 3×3 array. Optional per-axis sign multipliers let
+ * callers express the empirically verified Unity render-alignment variants
+ * (Billboard View uses −rz; Billboard Velocity uses −rx,−ry,−rz; Mesh uses +).
+ */
+function mat3Euler(
+  rx: number,
+  ry: number,
+  rz: number,
+  sx = 1,
+  sy = 1,
+  sz = 1
+): number[] {
+  const A = rx * sx;
+  const B = ry * sy;
+  const C = rz * sz;
+  const cA = Math.cos(A);
+  const sA = Math.sin(A);
+  const cB = Math.cos(B);
+  const sB = Math.sin(B);
+  const cC = Math.cos(C);
+  const sC = Math.sin(C);
+  return [
+    cB * cC + sB * sA * sC,
+    -cB * sC + sB * sA * cC,
+    sB * cA,
+    cA * sC,
+    cA * cC,
+    -sA,
+    -sB * cC + cB * sA * sC,
+    sB * sC + cB * sA * cC,
+    cB * cA,
+  ];
+}
+
+/** Row-major 3×3 multiply A·B */
+function mat3Mul(A: number[], B: number[]): number[] {
+  const out = new Array<number>(9);
+  for (let r = 0; r < 3; r++) {
+    const a0 = A[r * 3];
+    const a1 = A[r * 3 + 1];
+    const a2 = A[r * 3 + 2];
+    for (let c = 0; c < 3; c++) {
+      out[r * 3 + c] = a0 * B[c] + a1 * B[3 + c] + a2 * B[6 + c];
+    }
+  }
+  return out;
+}
+
+/**
+ * Unity RenderAlignment=Velocity basis.
+ *  - `cyc`: Billboard lookup basis `LookRotation(forward=v, upwards=+Z)`
+ *    (columns X=Y, Y=Z, Z=X for v=+X) — verified with Billboard BakeMesh probe.
+ *  - `std`: Mesh lookup basis `LookRotation(forward=v, upwards=+Y)` used by the
+ *    existing VelAlignProbe-calibrated mesh path.
+ * Returns a row-major 3×3 matrix.
+ */
+function velocityBasis(
+  vx: number,
+  vy: number,
+  vz: number,
+  kind: 'cyc' | 'std'
+): number[] {
+  const L = Math.sqrt(vx * vx + vy * vy + vz * vz);
+  if (!(L > 1e-9)) {
+    return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  }
+  const zx = vx / L;
+  const zy = vy / L;
+  const zz = vz / L;
+  let xx: number;
+  let xy: number;
+  let xz: number;
+  if (kind === 'cyc') {
+    // x = normalize(cross(up=(0,0,1), z)) = (-zy, zx, 0)
+    const hl = Math.hypot(zx, zy);
+    if (hl > 1e-6) {
+      xx = -zy / hl;
+      xy = zx / hl;
+      xz = 0;
+    } else {
+      xx = 1;
+      xy = 0;
+      xz = 0;
+    }
+  } else {
+    const xl = Math.hypot(zz, zx);
+    if (xl > 1e-6) {
+      xx = zz / xl;
+      xy = 0;
+      xz = -zx / xl;
+    } else {
+      xx = 1;
+      xy = 0;
+      xz = 0;
+    }
+  }
+  // y = cross(z, x)
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+  // columns X, Y, Z -> row-major rows
+  return [xx, yx, zx, xy, yy, zy, xz, yz, zz];
 }
 
 /**
@@ -2048,10 +2193,20 @@ type Particle = {
    * 世界宽度再乘一次世界尺寸（双倍变换缩放）。
    */
   sizeLocalX: number;
+  /** P1: Y local/prefab-unit size (mirror of sizeLocalX for sub-emitter inherit) */
+  sizeLocalY: number;
+  /** Mesh Z diameter in world units (3D mesh particles only; 0/absent use sizeX) */
+  sizeZ: number;
+  /** Trail width TwoCurves per-particle mix (0 for legacy/constant widths) */
+  trailWidthMix: number;
+  /** True when tiltOn comes from alignToDirection (legacy aligned-basis path) */
+  tiltFromAlign: boolean;
   /** 贴图当前朝向（弧度） */
   rot: number;
-  /** 限速上限（世界单位/秒，出生时定死，避免每帧重抽随机区间） */
+  /** 限速上限（世界单位/秒；常量/出生固定值，曲线模式见 step 的每帧求值） */
   clampLimit: number;
+  /** TwoCurves 模式下出生抽定的逐粒子随机系数（终生不变） */
+  clampMix: number;
   /**
    * UV 序列帧 `frameOverTime` 的**出生采样值**。
    *
@@ -2225,8 +2380,9 @@ type Particle = {
    */
   tiltLocal: boolean;
   /**
-   * P1 `ringBufferMode=1 (PauseUntilReplaced)`：是否**已经**停在寿命末态。
-   * 到达寿命的那一帧仍参与一次积分（让末态位置走到 age=life），下一帧起跳过模拟。
+   * P1 `ringBufferMode=1 (PauseUntilReplaced)`：是否**已经**到达寿命末态（标记）。
+   * 2026-12-29 Unity 实测更正：只暂停 age（钳在 life），模块仿真继续；该字段仅作
+   * 「已到末态」标记保留（旧实现据此整体跳过模块是先前的错误语义）。
    */
   ringPaused: boolean;
 
@@ -2297,6 +2453,8 @@ type DetachedTrail = {
   rdw: number;
   /** P2 trail TwoGradients/TwoColors 固定随机系数（冻结；旧 config 不读） */
   cmix: number;
+  /** Trail width TwoCurves per-particle mix (frozen with the detached ribbon) */
+  widthMix: number;
   /** P2 Static textureMode 头端冻结 UV（负累计行程） */
   headU: number;
 };
@@ -2536,6 +2694,20 @@ export class ParticleAnimator {
   private nzEffX = 0;
   private nzEffY = 0;
   private nzEffZ = 0;
+  /** 可选 Noise strength / positionAmount 曲线（缺省 null ⇒ 旧常量路径逐位不变） */
+  private nzStrengthCurve: ParticleMinMax | null = null;
+  private nzStrengthYCurve: ParticleMinMax | null = null;
+  private nzStrengthZCurve: ParticleMinMax | null = null;
+  private nzPosCurve: ParticleMinMax | null = null;
+  /** `ClampVelocity.magnitude` 曲线（非 null 时按粒子 pr 逐帧求值） */
+  private clampMag: ParticleMinMax | null = null;
+  /** 系统 RNG 种子（固定 prefab seed 或旧名字长度回退） */
+  private rngSeed = 0;
+  /** EmissionModule.rateOverTime 的预计算：模式/曲线 + 系统固定随机系数 */
+  private rateMode = 0;
+  private rateConst = 0;
+  private rateCurve: ParticleMinMax | null = null;
+  private rateMix = 0;
   /** `timeMode`：0 Lifetime / 1 Speed / 2 FPS */
   private uvTimeMode = 0;
   /** `timeMode = 2` 的帧率（帧/秒） */
@@ -2543,7 +2715,7 @@ export class ParticleAnimator {
   /** `timeMode = 1` 的速度区间（**世界单位/秒**，已乘 `localScale × unitScale`） */
   private uvSpdR0 = 0;
   private uvSpdR1 = 1;
-  /** `startFrame`（帧号；`null` ⇒ 恒 0 = 现状） */
+  /** `startFrame`（0..1 归一化相位；`null` ⇒ 0 = 现状） */
   private uvStart: ParticleMinMax | null = null;
   /** `animationType === 1`（Single Row） */
   private uvSingleRow = false;
@@ -2600,7 +2772,7 @@ export class ParticleAnimator {
   /** Stretched：沿速度方向的长度系数（见 `config.type.ts` 逐字依据） */
   private rVelScale = 0;
   private rLenScale = 0;
-  /** 屏幕尺寸钳制（**视口高的比例**）；`rMaxSize <= 0` ⇒ 关闭 */
+  /** 屏幕尺寸钳制（**视口高的比例**）；两者均 <= 0 ⇒ 关闭，单边声明也可生效 */
   private rMinSize = 0;
   private rMaxSize = 0;
   /**
@@ -2615,6 +2787,10 @@ export class ParticleAnimator {
   private rMeshPos: Float32Array | null = null;
   private rMeshUv: Float32Array | null = null;
   private rMeshIdx: Uint16Array | null = null;
+  /** 3D mesh: per-vertex z (null for legacy 2D meshes) + decoded normal/tangent */
+  private rMeshZ: Float32Array | null = null;
+  private rMeshNormals: Float32Array | null = null;
+  private rMeshTangents: Float32Array | null = null;
   private rMeshScale = 1;
   /** mesh 的 UV 包围盒（`min + max − uv` 即在该轴上镜像 —— 用于 `flip`） */
   private rMeshUMin = 0;
@@ -2672,10 +2848,42 @@ export class ParticleAnimator {
   private rdRotater = 0;
   private rdQuse = 0;
   private rdPower = 1;
-  /** 额外顶点流：`(baseU, baseV, customData.x, 0)`，仅 raodongOn 时创建 */
+  /** 额外顶点流：`(baseU, baseV, customData.x, 0)`，仅任一材质有 raodong 时创建 */
   private rdAttr: THREE.BufferAttribute | null = null;
-  /** 顶点/片元 `uTime`（= 系统时间）共享引用；非 raodong 为 null */
+  /** 顶点/片元 `uTime`（全局 `_Time.y`）共享引用；非 raodong 为 null */
   private uTimeUniform: { value: number } | null = null;
+  /* ── Dissolve shader (`FX_qqc/FX_rongjie_ruanbian[_add]`, 2026-12-29) ── */
+  private dissolveOn = false;
+  private dissolveRongjie = 0;
+  private dissolveEdgeWidth = 0;
+  private dissolveRuanying = 1;
+  private dissolveAlpha = 1;
+  private dissolveMainColor: [number, number, number, number] = [1, 1, 1, 1];
+  private dissolveEdgeColor: [number, number, number, number] = [1, 1, 1, 1];
+  private dissolveScaleX = 1;
+  private dissolveScaleY = 1;
+  private dissolveOffX = 0;
+  private dissolveOffY = 0;
+  private dissolveAttr: THREE.BufferAttribute | null = null;
+  /* ── Trail material own `_mask02` / raodong layer ── */
+  private trailMask02On = false;
+  private trailMask02ScaleX = 1;
+  private trailMask02ScaleY = 1;
+  private trailMask02OffX = 0;
+  private trailMask02OffY = 0;
+  private trailMask02DriftX = 0;
+  private trailMask02DriftY = 0;
+  private trailRaodongOn = false;
+  private trailRdScaleX = 1;
+  private trailRdScaleY = 1;
+  private trailRdOffX = 0;
+  private trailRdOffY = 0;
+  private trailRdDriftX = 0;
+  private trailRdDriftY = 0;
+  private trailRdStrength = 0;
+  private trailRdRotater = 0;
+  private trailRdQuse = 0;
+  private trailRdPower = 1;
   /**
    * `sortingFudge × fudgeToZ` 的 z 微调（世界单位，正 = 更靠近相机）。
    * 缺省 `0` ⇒ `mesh.position.z` 保持 config 给的值（现有产物逐位不变）。
@@ -2748,6 +2956,14 @@ export class ParticleAnimator {
   /** 构造时因 subEmitters 绑定尚未注入而推迟的 prewarm（setSubEmitterBindings 补跑） */
   private prewarmPendingWithSubs = false;
   private subTriggerSeq = 0;
+  /** True when this animator is a pooled sub-emitter child instance */
+  private subInstance = false;
+  /** Sub-emitter child: parent particle died ⇒ stop emitting, keep old particles */
+  private subEmitStopped = false;
+  /** Host-level stop (action end): block all emission incl. sub-emitter triggers;
+   *  distinct from `subEmitStopped` set when a sub-emitter's parent dies, which
+   *  still allows the child's existing particles to trigger death sub-emitters. */
+  private hostEmitStopped = false;
   /** 当前实例作为「子发射器实例」被激活时，父粒子提供的继承快照 */
   private inherited: InheritedProps | null = null;
 
@@ -2916,7 +3132,13 @@ export class ParticleAnimator {
     trailTexture?: THREE.Texture | null,
     trailMaskTexture?: THREE.Texture | null,
     /** `_mask02`（UVliudong / UVliudong_Blended02）；空槽传 null/省略 */
-    mask02Texture?: THREE.Texture | null
+    mask02Texture?: THREE.Texture | null,
+    /** `_Rongjie_tietu` dissolve noise texture (FX_rongjie_ruanbian[_add]) */
+    dissolveTexture?: THREE.Texture | null,
+    /** Trail material own `_mask02` slot (UVliudong_Blended02 trail) */
+    trailMask02Texture?: THREE.Texture | null,
+    /** Trail material own `_Raodong_tex` slot (raodong trail) */
+    trailRaodongTexture?: THREE.Texture | null
   ) {
     if (!texture) {
       throw 'particle texture does not fully loaded';
@@ -3036,7 +3258,42 @@ export class ParticleAnimator {
       typeof spriteTiltDeg === 'number' && isFinite(spriteTiltDeg)
         ? spriteTiltDeg
         : 0;
-    this.rng = new Rng(1013 + meshConfig.name.length * 7919);
+    /**
+     * RNG seed: prefer the prefab's fixed `randomSeed` (only when
+     * `autoRandomSeed === false` / omitted). `0` is a legal seed — never use a
+     * truthiness check. With a fixed seed the system name is NOT mixed in, so
+     * two systems with the same seed + config draw the identical sequence
+     * (needed for paired halves such as Ennis_S4 `hudie` / `hudie (1)` and
+     * matching Unity's fixed-seed behaviour). Old configs without the fields
+     * keep the legacy `1013 + name.length * 7919`.
+     */
+    const fixedSeedRaw = meshConfig.randomSeed;
+    const fixedSeedOk =
+      meshConfig.autoRandomSeed !== true &&
+      typeof fixedSeedRaw === 'number' &&
+      Number.isFinite(fixedSeedRaw);
+    this.rngSeed = fixedSeedOk
+      ? (Math.trunc(fixedSeedRaw as number) >>> 0)
+      : 1013 + meshConfig.name.length * 7919;
+    this.rng = new Rng(this.rngSeed);
+    /**
+     * Emission rateOverTime precompute (2026-12-29): non-constant modes are
+     * sampled over normalized emission-cycle time (see step §2). The random
+     * mix for TwoCurves/TwoConstants is derived deterministically from the
+     * system seed (not the particle RNG stream, so particle draw order stays
+     * intact). Constant mode keeps the old single-step accumulator path.
+     */
+    const rateMMRaw = meshConfig.emission && meshConfig.emission.rateOverTime;
+    this.rateCurve = p1Curve(rateMMRaw);
+    this.rateMode = this.rateCurve
+      ? Math.floor(Number(this.rateCurve.mode) || 0)
+      : 0;
+    this.rateConst = this.rateCurve ? this.rateCurve.a : 0;
+    this.rateMix = mixForSeed(this.rngSeed, 0x51ed270b);
+    this.clampMag =
+      meshConfig.clamp && meshConfig.clamp.enabled
+        ? p1Curve(meshConfig.clamp.magnitude)
+        : null;
     /**
      * P0（2026-12-21）：`startDelay` / `gravityModifier` 的 MinMaxCurve 形态。
      * 只在新字段存在时才走入新路径；旧 config 缺省 ⇒ 不消耗 rng，逐位不变。
@@ -3234,6 +3491,10 @@ export class ParticleAnimator {
             ? (nz.strengthZ as number)
             : nz.strength
           : nz.strength) * k;
+      this.nzStrengthCurve = p1Curve(nz.strengthCurve);
+      this.nzStrengthYCurve = p1Curve(nz.strengthYCurve);
+      this.nzStrengthZCurve = p1Curve(nz.strengthZCurve);
+      this.nzPosCurve = p1Curve(nz.positionAmountCurve);
     }
 
     const uvc = meshConfig.uv;
@@ -3337,6 +3598,40 @@ export class ParticleAnimator {
         : 1;
     }
 
+    /* ── Dissolve shader (`FX_qqc/FX_rongjie_ruanbian[_add]`, 2026-12-29) ── */
+    const dsv = meshConfig.dissolve;
+    if (dsv && typeof dsv === 'object') {
+      this.dissolveOn = true;
+      const num = (v: any, d: number): number =>
+        typeof v === 'number' && Number.isFinite(v) ? v : d;
+      this.dissolveRongjie = num(dsv.rongjie, 0);
+      this.dissolveEdgeWidth = num(dsv.edgeWidth, 0);
+      this.dissolveRuanying = num(dsv.ruanying, 0.5);
+      this.dissolveAlpha = num(dsv.alpha, 1);
+      const mc = dsv.mainColor;
+      if (Array.isArray(mc) && mc.length >= 4) {
+        for (let i = 0; i < 4; i++) {
+          const v = Number(mc[i]);
+          if (Number.isFinite(v) && v >= 0) this.dissolveMainColor[i] = v;
+        }
+      }
+      const ec = dsv.edgeColor;
+      if (Array.isArray(ec) && ec.length >= 4) {
+        for (let i = 0; i < 4; i++) {
+          const v = Number(ec[i]);
+          if (Number.isFinite(v) && v >= 0) this.dissolveEdgeColor[i] = v;
+        }
+      }
+      if (Array.isArray(dsv.rongjieUvScale) && dsv.rongjieUvScale.length >= 2) {
+        if (Number.isFinite(dsv.rongjieUvScale[0])) this.dissolveScaleX = dsv.rongjieUvScale[0];
+        if (Number.isFinite(dsv.rongjieUvScale[1])) this.dissolveScaleY = dsv.rongjieUvScale[1];
+      }
+      if (Array.isArray(dsv.rongjieUvOffset) && dsv.rongjieUvOffset.length >= 2) {
+        if (Number.isFinite(dsv.rongjieUvOffset[0])) this.dissolveOffX = dsv.rongjieUvOffset[0];
+        if (Number.isFinite(dsv.rongjieUvOffset[1])) this.dissolveOffY = dsv.rongjieUvOffset[1];
+      }
+    }
+
     /* ── P3 渲染侧（`ParticleSystemRenderer`）──────────────────────────────
      * 整段 `if (rd)` 包住 ⇒ 缺省（无 `renderer` 字段）时下面这些量一个都不改，
      * 与 P3 之前逐位一致（Billboard + 绕中心枢轴 + 不自转开关 + 无 mesh）。
@@ -3408,7 +3703,16 @@ export class ParticleAnimator {
        */
       const msh = rd.mesh;
       if (rm === 4 && msh && msh.positions && msh.uv0 && msh.indices) {
-        const nv = Math.floor(msh.positions.length / 2);
+        const uvN = Math.floor(msh.uv0.length / 2);
+        const stride3 =
+          uvN > 0 && msh.positions.length === uvN * 3 ? 3 : 2;
+        const nv =
+          stride3 === 3
+            ? uvN
+            : Math.min(
+                Math.floor(msh.positions.length / 2),
+                uvN > 0 ? uvN : Infinity
+              );
         const ok =
           nv > 0 &&
           msh.indices.length >= 3 &&
@@ -3416,8 +3720,48 @@ export class ParticleAnimator {
           msh.indices.length <= 65535 &&
           msh.indices.every((i) => i >= 0 && i < nv);
         if (ok) {
-          this.rMeshPos = new Float32Array(msh.positions);
-          this.rMeshUv = new Float32Array(msh.uv0);
+          const posXY = new Float32Array(nv * 2);
+          const zArr = new Float32Array(nv);
+          let anyZ = false;
+          for (let i = 0; i < nv; i++) {
+            if (stride3 === 3) {
+              posXY[i * 2] = Number(msh.positions[i * 3]) || 0;
+              posXY[i * 2 + 1] = Number(msh.positions[i * 3 + 1]) || 0;
+              zArr[i] = Number(msh.positions[i * 3 + 2]) || 0;
+              if (Math.abs(zArr[i]) > 1e-7) anyZ = true;
+            } else {
+              posXY[i * 2] = Number(msh.positions[i * 2]) || 0;
+              posXY[i * 2 + 1] = Number(msh.positions[i * 2 + 1]) || 0;
+            }
+          }
+          const zSrc = (msh as any).positionsZ;
+          if (Array.isArray(zSrc) && zSrc.length >= nv) {
+            anyZ = false;
+            for (let i = 0; i < nv; i++) {
+              const zv = Number(zSrc[i]);
+              zArr[i] = Number.isFinite(zv) ? zv : 0;
+              if (Math.abs(zArr[i]) > 1e-7) anyZ = true;
+            }
+          }
+          this.rMeshPos = posXY;
+          this.rMeshZ = anyZ ? zArr : null;
+          const nrmSrc = (msh as any).normals;
+          if (Array.isArray(nrmSrc) && nrmSrc.length >= nv * 3) {
+            this.rMeshNormals = new Float32Array(nv * 3);
+            for (let i = 0; i < nv * 3; i++) {
+              const nv2 = Number(nrmSrc[i]);
+              this.rMeshNormals[i] = Number.isFinite(nv2) ? nv2 : 0;
+            }
+          }
+          const tanSrc = (msh as any).tangents;
+          if (Array.isArray(tanSrc) && tanSrc.length >= nv * 4) {
+            this.rMeshTangents = new Float32Array(nv * 4);
+            for (let i = 0; i < nv * 4; i++) {
+              const tv = Number(tanSrc[i]);
+              this.rMeshTangents[i] = Number.isFinite(tv) ? tv : 0;
+            }
+          }
+          this.rMeshUv = new Float32Array(msh.uv0.slice(0, nv * 2));
           this.rMeshIdx = new Uint16Array(msh.indices);
           this.rMeshScale = isFinite(msh.scale as number)
             ? (msh.scale as number)
@@ -3440,7 +3784,7 @@ export class ParticleAnimator {
           this.rMeshVMin = v0m;
           this.rMeshVMax = v1m;
           const extendU = Number(meshConfig.meshExtendU);
-          if (isFinite(extendU) && extendU > 0) {
+          if (isFinite(extendU) && extendU > 0 && !this.rMeshZ) {
             const ext = extendMeshU(
               this.rMeshPos,
               this.rMeshUv,
@@ -3464,6 +3808,32 @@ export class ParticleAnimator {
           }
         }
       }
+    }
+    /**
+     * P1 `ShapeModule.arcSpread`：Unity P1Probe 证明非 0 会把弧上角度离散化，
+     * 但本引擎暂无 Unity 全档位 golden（全包 110 皮肤为 0）。解码器保留字段，
+     * 运行时按 0 连续弧处理；非 0 时构造期显式告警，避免静默失真。
+     */
+    const shCfg: any = (meshConfig as any).shape;
+    if (shCfg && shCfg.enabled) {
+      const spreadVal = Number(shCfg.arcSpread);
+      if (Number.isFinite(spreadVal) && spreadVal !== 0) {
+        console.warn(
+          '[particle] %s: arcSpread=%s 未实现（按 0 连续弧处理；Unity 会离散化弧上角度）',
+          meshConfig.name,
+          spreadVal
+        );
+      }
+    }
+    if (
+      rd &&
+      Number((rd as any).renderMode) === 4 &&
+      !this.rMeshIdx
+    ) {
+      console.warn(
+        '[particle] %s: renderMode=4 (Mesh) 缺少可用 mesh，已回退默认 quad（保留渲染）',
+        meshConfig.name
+      );
     }
 
     /**
@@ -3502,7 +3872,10 @@ export class ParticleAnimator {
       ? Math.max(1e-4, meshConfig.trail!.minVertexDistance)
       : 0.2;
     this.trailMaxPts = this.trailOn
-      ? Math.max(2, Math.floor(meshConfig.trail!.maxPoints ?? 64))
+      ? Math.max(
+          2,
+          Math.min(2048, Math.floor(meshConfig.trail!.maxPoints ?? 64))
+        )
       : 0;
     this.trailTrailA = this.trailOn
       ? meshConfig.trail!.colorOverTrailAlpha ?? []
@@ -3586,6 +3959,41 @@ export class ParticleAnimator {
         const dy = Number(tAny.driftY);
         if (Number.isFinite(dx)) this.trailDriftX = dx;
         if (Number.isFinite(dy)) this.trailDriftY = dy;
+        // Trail material's own `_mask02` / raodong layer (UVliudong_Blended02 /
+        // raodong trail materials; 9 particles / 4 skins).
+        if (typeof tAny.mask02FileName === 'string' && tAny.mask02FileName) {
+          this.trailMask02On = true;
+          const m2s = readPair('mask02UvScale', 1, 1);
+          const m2o = readPair('mask02UvOffset', 0, 0);
+          this.trailMask02ScaleX = m2s[0];
+          this.trailMask02ScaleY = m2s[1];
+          this.trailMask02OffX = m2o[0];
+          this.trailMask02OffY = m2o[1];
+          const mdx = Number(tAny.mask02DriftX);
+          const mdy = Number(tAny.mask02DriftY);
+          if (Number.isFinite(mdx)) this.trailMask02DriftX = mdx;
+          if (Number.isFinite(mdy)) this.trailMask02DriftY = mdy;
+        }
+        const trd = tAny.raodong;
+        if (trd && typeof trd === 'object') {
+          this.trailRaodongOn = true;
+          if (Array.isArray(trd.uvScale) && trd.uvScale.length >= 2) {
+            if (Number.isFinite(trd.uvScale[0])) this.trailRdScaleX = trd.uvScale[0];
+            if (Number.isFinite(trd.uvScale[1])) this.trailRdScaleY = trd.uvScale[1];
+          }
+          if (Array.isArray(trd.uvOffset) && trd.uvOffset.length >= 2) {
+            if (Number.isFinite(trd.uvOffset[0])) this.trailRdOffX = trd.uvOffset[0];
+            if (Number.isFinite(trd.uvOffset[1])) this.trailRdOffY = trd.uvOffset[1];
+          }
+          if (Array.isArray(trd.drift) && trd.drift.length >= 2) {
+            if (Number.isFinite(trd.drift[0])) this.trailRdDriftX = trd.drift[0];
+            if (Number.isFinite(trd.drift[1])) this.trailRdDriftY = trd.drift[1];
+          }
+          if (Number.isFinite(trd.strength as number)) this.trailRdStrength = trd.strength as number;
+          if (Number.isFinite(trd.rotater as number)) this.trailRdRotater = trd.rotater as number;
+          if (Number.isFinite(trd.quse as number)) this.trailRdQuse = trd.quse as number;
+          if (Number.isFinite(trd.power as number)) this.trailRdPower = trd.power as number;
+        }
       }
     }
     /**
@@ -3595,9 +4003,12 @@ export class ParticleAnimator {
      */
     this.maxDetached =
       this.trailOn && !this.trailDieWithParticles
-        ? Math.max(
-            4,
-            Math.max(1, Math.floor(meshConfig.maxNumParticles || 1)) * 2
+        ? Math.min(
+            64,
+            Math.max(
+              4,
+              Math.max(1, Math.floor(meshConfig.maxNumParticles || 1)) * 2
+            )
           )
         : 0;
     /**
@@ -3637,8 +4048,16 @@ export class ParticleAnimator {
       new Float32Array(vertCap * 2),
       2
     );
-    if (this.mask02On) {
+    const needMask02Attr = this.mask02On || this.trailMask02On;
+    const needRdAttr = this.raodongOn || this.trailRaodongOn;
+    if (needMask02Attr) {
       this.uvMask02Attr = new THREE.BufferAttribute(
+        new Float32Array(vertCap * 2),
+        2
+      );
+    }
+    if (this.dissolveOn) {
+      this.dissolveAttr = new THREE.BufferAttribute(
         new Float32Array(vertCap * 2),
         2
       );
@@ -3664,9 +4083,12 @@ export class ParticleAnimator {
     if (this.uvMask02Attr) {
       this.geometry.setAttribute('aMask02Uv', this.uvMask02Attr);
     }
+    if (this.dissolveAttr) {
+      this.geometry.setAttribute('aDissolveUv', this.dissolveAttr);
+    }
     this.geometry.setAttribute('aAlpha', this.alphaAttr);
     this.geometry.setAttribute('aStartCol', this.startColAttr);
-    if (this.raodongOn) {
+    if (needRdAttr) {
       this.rdAttr = new THREE.BufferAttribute(new Float32Array(vertCap * 4), 4);
       this.geometry.setAttribute('aRd', this.rdAttr);
     }
@@ -3745,9 +4167,28 @@ export class ParticleAnimator {
     applyWrap(maskTexture, maskRepeat, maskRepeat);
     applyWrap(mask02Texture, mask02Repeat, mask02Repeat);
     applyWrap(raodongTexture, legacyRepeat, legacyRepeat);
+    if (this.dissolveOn) {
+      const dWrap = meshConfig.dissolveWrap;
+      const dissolveRepeat =
+        dWrap === 'repeat' ? true : dWrap === 'clamp' ? false : legacyRepeat;
+      applyWrap(dissolveTexture, dissolveRepeat, dissolveRepeat);
+    }
     if (this.trailSep) {
       applyWrap(trailTexture, true, true);
       applyWrap(trailMaskTexture, true, true);
+      if (this.trailMask02On) {
+        const trM02Wrap = meshConfig.trail?.mask02Wrap;
+        const trM02Repeat =
+          trM02Wrap === 'repeat'
+            ? true
+            : trM02Wrap === 'clamp'
+            ? false
+            : legacyRepeat;
+        applyWrap(trailMask02Texture, trM02Repeat, trM02Repeat);
+      }
+      if (this.trailRaodongOn) {
+        applyWrap(trailRaodongTexture, legacyRepeat, legacyRepeat);
+      }
     }
 
     /**
@@ -3835,17 +4276,19 @@ export class ParticleAnimator {
       }
     }
 
-    const uTimeUniform = this.raodongOn ? { value: 0 } : null;
+    const mask02Any = this.mask02On || this.trailMask02On;
+    const raodongAny = this.raodongOn || this.trailRaodongOn;
+    const uTimeUniform = raodongAny ? { value: 0 } : null;
     this.uTimeUniform = uTimeUniform;
     const uniforms: Record<string, { value: any }> = {
       uMap: { value: texture },
       uMask: { value: maskTexture || WHITE_1X1 },
       /** 是否有 `_mask` 槽（仅用于片元里选"取 rgb 塑形"还是"跳过"） */
       uHasMask: { value: maskTexture ? 1 : 0 },
-      ...(this.mask02On
+      ...(mask02Any
         ? {
             uMask02: { value: mask02Texture || WHITE_1X1 },
-            uHasMask02: { value: 1 },
+            uHasMask02: { value: this.mask02On ? 1 : 0 },
           }
         : {}),
       /** = 材质 `_Alphe` */
@@ -3867,25 +4310,49 @@ export class ParticleAnimator {
       uFadeBelowOn: { value: fadeBelowOn },
       /** (开始淡出的 mesh 本地 y, 淡出到 0 的 mesh 本地 y) */
       uFadeBelowRange: { value: fadeBelowRange },
+      ...(this.dissolveOn
+        ? {
+            uDissolve: { value: 1 },
+            uRjMap: { value: dissolveTexture || WHITE_1X1 },
+            uRjMainColor: {
+              value: new THREE.Vector4(
+                this.dissolveMainColor[0],
+                this.dissolveMainColor[1],
+                this.dissolveMainColor[2],
+                this.dissolveMainColor[3]
+              ),
+            },
+            uRjEdgeColor: {
+              value: new THREE.Vector4(
+                this.dissolveEdgeColor[0],
+                this.dissolveEdgeColor[1],
+                this.dissolveEdgeColor[2],
+                this.dissolveEdgeColor[3]
+              ),
+            },
+            uRjAlpha: { value: this.dissolveAlpha },
+            uRjRongjie: { value: this.dissolveRongjie },
+            uRjEdgeWidth: { value: this.dissolveEdgeWidth },
+            uRjRuanying: { value: this.dissolveRuanying },
+          }
+        : {}),
     };
-    if (this.raodongOn) {
+    if (raodongAny) {
       /**
-       * `FX_qqc/raodong_add` / `Sprites/raodong_add` 片元需要的 uniform。
+       * `FX_qqc/raodong_add` / `Sprites/raodong_add` / `raodong_alphablended` 片元 uniform。
+       * `uRdMode`: 0 off / 1 add / 2 alphablended（主材质用 `add ? 1 : 2`，
+       * 独立 trail 材质按 trail blend 设置，off 时保持 0 而不编译两套 shader）。
        * 公式逐字对应反编译 GLSL：
        *   noise = texture2D(_Raodong_tex, rdUV).xy
        *   d     = mix(noise, in_TEXCOORD0, in_TEXCOORD1.x) * _Dffuse_ST.xy
        *           * _G_Raodong_qiangdu + vs_TEXCOORD4
        *   gray  = dot(tex.rgb * tex.a * _color.rgb * _color.a, (0.3,0.59,0.11))
        *   out   = gray * mask.z * vs_COLOR0.rgb * vs_COLOR0.a, alpha = 1
-       * 注：`_qiangdu` 已由管线折进 `tint.rgb`（`SHADER_COLOR_SEMANTICS` 的 intensity），
-       * 故这里不再单乘 `maskStrength`，避免平方。
-       *
-       * `in_TEXCOORD1.x`：渲染器顶点流 `[0,1,3,4,5,34]` 中 UV(vec2)+UV2(vec2) 打包进
-       * TEXCOORD0（.xy/.zw），紧随其后的 Custom1XYZW(vec4, 流 34) 才是 TEXCOORD1 ⇒
-       * `in_TEXCOORD1.x = Custom1.x = vector0_0`。glow03 的 CustomDataModule 关闭且
-       * scalar=0 ⇒ 权重为 0；实现里按 `customData.enabled ? curve : 0` 逐粒子求值。
+       * `_qiangdu` 已由管线折进 `tint.rgb`，故这里不再单乘 `maskStrength`。
+       * `in_TEXCOORD1.x` = `Custom1.x = vector0_0`（CustomDataModule 关闭 ⇒ 0）。
        */
       uniforms.uRdMap = { value: raodongTexture || texture };
+      uniforms.uRdMode = { value: this.raodongOn ? (add ? 1 : 2) : 0 };
       uniforms.uTime = uTimeUniform as { value: number };
       uniforms.uRdRotater = { value: this.rdRotater };
       uniforms.uRdDrift = {
@@ -3908,10 +4375,11 @@ export class ParticleAnimator {
     const vertexShader = [
       'attribute float aAlpha;',
       'attribute vec2 aMaskUv;',
-      ...(this.mask02On ? ['attribute vec2 aMask02Uv;'] : []),
+      ...(mask02Any ? ['attribute vec2 aMask02Uv;'] : []),
+      ...(this.dissolveOn ? ['attribute vec2 aDissolveUv;'] : []),
       /** ★ 逐粒子 startColor（vs_COLOR0）—— 不再是 uniform，见 startColAttr 的说明 */
       'attribute vec4 aStartCol;',
-      ...(this.raodongOn
+      ...(raodongAny
         ? [
             'attribute vec4 aRd;',
             'uniform float uTime;',
@@ -3926,17 +4394,19 @@ export class ParticleAnimator {
         : []),
       'varying vec2 vTexUv;',
       'varying vec2 vMaskUv;',
-      ...(this.mask02On ? ['varying vec2 vMask02Uv;'] : []),
+      ...(mask02Any ? ['varying vec2 vMask02Uv;'] : []),
+      ...(this.dissolveOn ? ['varying vec2 vDissolveUv;'] : []),
       'varying float vAlpha;',
       'varying vec4 vStartCol;',
       'varying vec2 vClipLocal;',
       'void main() {',
       '  vTexUv = uv;',
       '  vMaskUv = aMaskUv;',
-      ...(this.mask02On ? ['  vMask02Uv = aMask02Uv;'] : []),
+      ...(mask02Any ? ['  vMask02Uv = aMask02Uv;'] : []),
+      ...(this.dissolveOn ? ['  vDissolveUv = aDissolveUv;'] : []),
       '  vAlpha = aAlpha;',
       '  vStartCol = aStartCol;',
-      ...(this.raodongOn
+      ...(raodongAny
         ? [
             '  vBaseUv = aRd.xy;',
             '  vRdWeight = aRd.z;',
@@ -3954,18 +4424,17 @@ export class ParticleAnimator {
     ].join('\n');
 
     /**
-     * 片元 = 两支 shader 的合并实现（用 `uAdditive` 这个 uniform 常量分支区分，
-     * 分支是 uniform 的，GPU 侧无发散代价）；raodong_add 存在时单独编译一条路径
-     * （对应游戏 `FX_qqc/raodong_add` 编译后 GLSL，见上方 uniforms 注释）。
-     * 常量（`_Color = (1,1,1,1)`、`_mask02` 空槽 ⇒ 1.0）已按规格直接折掉。
-     * 注意两支取 `_mask` 的**通道不同**：`UVliudong` 取 **rgb**（灰度塑形），
-     * `UVliudong_Blended` 取 **x**（= r 通道）；`raodong_add` 取 **z**（蓝通道）。
+     * 片元 = 多支 shader 的合并实现（uniform 分支，GPU 侧无发散代价）：
+     *   · dissolve (`uDissolve`)：`FX_qqc/FX_rongjie_ruanbian[_add]`（0029/0006 GLSL）；
+     *   · raodong (`uRdMode` 1 add / 2 alphablended)：`FX_qqc/raodong_*`；
+     *   · 其余：`UVliudong`（加色预乘、alpha 恒 1）/ `UVliudong_Blended`（真实 alpha）。
+     * 注意 `_mask` 通道：UVliudong 取 rgb、Blended/mask02/raodong 取 x、raodong 取 z。
      */
     const fragmentShader = [
       'uniform sampler2D uMap;',
       'uniform sampler2D uMask;',
       'uniform float uHasMask;',
-      ...(this.mask02On
+      ...(mask02Any
         ? ['uniform sampler2D uMask02;', 'uniform float uHasMask02;']
         : []),
       'uniform float uAlphe;',
@@ -3975,9 +4444,10 @@ export class ParticleAnimator {
       'uniform vec4 uClipRect;',
       'uniform float uFadeBelowOn;',
       'uniform vec2 uFadeBelowRange;',
-      ...(this.raodongOn
+      ...(raodongAny
         ? [
             'uniform sampler2D uRdMap;',
+            'uniform float uRdMode;',
             'uniform vec2 uTexScaleST;',
             'uniform float uRdStrength;',
             'uniform float uRdQuse;',
@@ -3987,9 +4457,22 @@ export class ParticleAnimator {
             'varying float vRdWeight;',
           ]
         : []),
+      ...(this.dissolveOn
+        ? [
+            'uniform float uDissolve;',
+            'uniform sampler2D uRjMap;',
+            'uniform vec4 uRjMainColor;',
+            'uniform vec4 uRjEdgeColor;',
+            'uniform float uRjAlpha;',
+            'uniform float uRjRongjie;',
+            'uniform float uRjEdgeWidth;',
+            'uniform float uRjRuanying;',
+            'varying vec2 vDissolveUv;',
+          ]
+        : []),
       'varying vec2 vTexUv;',
       'varying vec2 vMaskUv;',
-      ...(this.mask02On ? ['varying vec2 vMask02Uv;'] : []),
+      ...(mask02Any ? ['varying vec2 vMask02Uv;'] : []),
       'varying float vAlpha;',
       'varying vec4 vStartCol;',
       'varying vec2 vClipLocal;',
@@ -4004,79 +4487,111 @@ export class ParticleAnimator {
       '      discard;',
       '    }',
       '  }',
-      ...(this.raodongOn
-        ? add
-          ? [
-              // ── raodong_add：噪声扰动 UV + 遮罩 .z + 灰度点积 + 加色（alpha 恒 1）──
-              '  vec2 rdNoise = texture2D(uRdMap, vRdUv).xy;',
-              '  vec2 rdUv = vRdWeight * (vBaseUv - rdNoise) + rdNoise;',
-              '  rdUv = rdUv * uTexScaleST * uRdStrength + vTexUv;',
-              '  vec4 rdTex = texture2D(uMap, rdUv);',
-              '  vec3 rdColor = rdTex.rgb * rdTex.a * uTint.rgb * uTint.a;',
-              '  float rdGray = dot(rdColor, vec3(0.300000012, 0.589999974, 0.109999999));',
-              '  float rdMask = uHasMask > 0.5 ? texture2D(uMask, vMaskUv).z : 1.0;',
-              '  rdGray *= rdMask;',
-              '  gl_FragColor = vec4(rdGray * vStartCol.rgb * vStartCol.a * uAlphe * vAlpha * fade, 1.0);',
-            ]
-          : [
-              // ── raodong_alphablended（Colcher_S2 huaban）：噪声扰动 UV + gamma +
-              // 去饱和 `_quse` + 遮罩 .z + 真实 alpha（逐字对应 0050 GLSL）──
-              '  vec2 rdNoise = texture2D(uRdMap, vRdUv).xy;',
-              '  vec2 rdUv = vRdWeight * (vBaseUv - rdNoise) + rdNoise;',
-              '  rdUv = rdUv * uTexScaleST * uRdStrength + vTexUv;',
-              '  vec4 rdTex = texture2D(uMap, rdUv);',
-              '  vec3 rdColor = rdTex.rgb * uTint.rgb;',
-              '  rdColor = pow(max(rdColor, vec3(0.0)), vec3(uRdPower));',
-              '  float rdGray = dot(rdColor, vec3(0.300000012, 0.589999974, 0.109999999));',
-              '  rdColor = rdColor + uRdQuse * (vec3(rdGray) - rdColor);',
-              '  float rdMask = uHasMask > 0.5 ? texture2D(uMask, vMaskUv).z : 1.0;',
-              '  vec3 rdOut = rdColor * rdMask * vStartCol.rgb * uAlphe;',
-              '  float rdAlpha = rdTex.a * uTint.a * vStartCol.a * rdMask * uAlphe * vAlpha * fade;',
-              '  gl_FragColor = vec4(rdOut, rdAlpha);',
-            ]
-        : [
-            '  vec4 tex = texture2D(uMap, vTexUv);',
-            '  if (uAdditive > 0.5) {',
-            // ── UVliudong：mask 的 rgb 塑形 + 预乘 + 加色 + alpha 恒 1 ──
-            '    vec3 maskRgb = uHasMask > 0.5',
-            '      ? texture2D(uMask, vMaskUv).rgb : vec3(1.0);',
-            '    vec3 c = maskRgb * tex.rgb;',
-            // uTint（材质 `_TintColor` 等）先乘进 rgb 与 alpha，再预乘 —— 与 Unity 片元
-            // `(2 × vertexColor) × tex × _TintColor` 的乘法顺序无关，但缺省 (1,1,1,1) 时逐位不变。
-            '    float a = tex.a * vStartCol.a * uTint.a;',
-            // Unity Legacy 粒子 shader 把加色 alpha 截断到 1（`SV_Target0.w = clamp(w, 0, 1)`）：
-            // 只有 tint 的 alpha 超过 1（材质 `_TintColor.a > 0.5`）时才可能触发。
-            '    if (uTint.a > 1.0) { a = min(a, 1.0); }',
-            '    c *= vStartCol.rgb * uTint.rgb;',
-            '    c *= a;',
-            '    c *= uAlphe;',
-            ...(this.mask02On
-              ? [
-                  // UVliudong: mask02.x 乘在预乘完成后的最终 rgb 上，alpha 恒 1。
-                  '    c *= uHasMask02 > 0.5',
-                  '      ? texture2D(uMask02, vMask02Uv).x : 1.0;',
-                ]
-              : []),
-            '    gl_FragColor = vec4(c * vAlpha * fade, 1.0);',
+      ...(this.dissolveOn
+        ? [
+            '  if (uDissolve > 0.5) {',
+            // ── FX_qqc/FX_rongjie_ruanbian[_add] 逐字翻译（0029 / 0006 GLSL）──
+            '    vec4 rjTex = texture2D(uMap, vTexUv);',
+            '    float rjNoise = texture2D(uRjMap, vDissolveUv).x;',
+            '    float rjBase = rjNoise + 1.0;',
+            '    float rjT0 = min(1.0 - (vStartCol.a * vAlpha), 2.0) + uRjRongjie;',
+            '    float rjIn0 = clamp(rjBase - 2.01 * rjT0, 0.0, 1.0);',
+            '    float rjT1 = clamp(rjT0 + uRjEdgeWidth, 0.0, 1.0);',
+            '    float rjOut0 = clamp(rjBase - 2.01 * rjT1, 0.0, 1.0);',
+            '    float rjLo = 1.0 - uRjRuanying;',
+            '    float rjDen = uRjRuanying - rjLo;',
+            '    float rjInv = abs(rjDen) > 1e-6 ? 1.0 / rjDen : 0.0;',
+            '    float rjInner = clamp((rjIn0 - rjLo) * rjInv, 0.0, 1.0);',
+            '    float rjOuter = clamp((rjOut0 - rjLo) * rjInv, 0.0, 1.0);',
+            '    float rjSmoothIn = rjInner * rjInner * (3.0 - 2.0 * rjInner);',
+            '    float rjSmoothOut = rjOuter * rjOuter * (3.0 - 2.0 * rjOuter);',
+            '    vec3 rjMain = rjTex.rgb * uRjMainColor.rgb;',
+            '    vec3 rjEdge = rjTex.rgb * uRjEdgeColor.rgb;',
+            '    vec3 rjRgb = rjSmoothIn * (rjMain * vStartCol.rgb - rjEdge) + rjEdge;',
+            '    float rjMask = uHasMask > 0.5 ? texture2D(uMask, vMaskUv).x : 1.0;',
+            '    float rjA = rjSmoothOut * (rjTex.a * uRjAlpha * rjMask) * uRjEdgeColor.a;',
+            '    if (uAdditive > 0.5) {',
+            '      gl_FragColor = vec4(rjRgb * rjA * fade, 1.0);',
+            '    } else {',
+            '      gl_FragColor = vec4(rjRgb, rjA * fade);',
+            '    }',
             '  } else {',
-            // ── UVliudong_Blended / UVliudong_Blended02：mask 的 x 塑形 + 真实 alpha ──
-            '    float m = uHasMask > 0.5 ? texture2D(uMask, vMaskUv).x : 1.0;',
-            ...(this.mask02On
-              ? [
-                  // Blended02: mask02.x 只乘 alpha（rgb 保持原样），与反编译 GLSL 一致。
-                  '    float m02 = uHasMask02 > 0.5',
-                  '      ? texture2D(uMask02, vMask02Uv).x : 1.0;',
-                ]
-              : []),
-            '    vec3 c = tex.rgb * m * vStartCol.rgb * uTint.rgb * uAlphe;',
-            ...(this.mask02On
-              ? [
-                  '    float a = m * m02 * tex.a * vStartCol.a * uTint.a * uAlphe;',
-                ]
-              : ['    float a = m * tex.a * vStartCol.a * uTint.a * uAlphe;']),
-            '    gl_FragColor = vec4(c, a * vAlpha * fade);',
-            '  }',
-          ]),
+          ]
+        : []),
+      ...(raodongAny
+        ? [
+            '  if (uRdMode > 1.5) {',
+            // ── raodong_alphablended（Colcher_S2 huaban）：噪声扰动 UV + gamma +
+            // 去饱和 `_quse` + 遮罩 .z + 真实 alpha（逐字对应 0050 GLSL）──
+            '    vec2 rdNoise = texture2D(uRdMap, vRdUv).xy;',
+            '    vec2 rdUv = vRdWeight * (vBaseUv - rdNoise) + rdNoise;',
+            '    rdUv = rdUv * uTexScaleST * uRdStrength + vTexUv;',
+            '    vec4 rdTex = texture2D(uMap, rdUv);',
+            '    vec3 rdColor = rdTex.rgb * uTint.rgb;',
+            '    rdColor = pow(max(rdColor, vec3(0.0)), vec3(uRdPower));',
+            '    float rdGray = dot(rdColor, vec3(0.300000012, 0.589999974, 0.109999999));',
+            '    rdColor = rdColor + uRdQuse * (vec3(rdGray) - rdColor);',
+            '    float rdMask = uHasMask > 0.5 ? texture2D(uMask, vMaskUv).z : 1.0;',
+            '    vec3 rdOut = rdColor * rdMask * vStartCol.rgb * uAlphe;',
+            '    float rdAlpha = rdTex.a * uTint.a * vStartCol.a * rdMask * uAlphe * vAlpha * fade;',
+            '    gl_FragColor = vec4(rdOut, rdAlpha);',
+            '  } else if (uRdMode > 0.5) {',
+            // ── raodong_add：噪声扰动 UV + 遮罩 .z + 灰度点积 + 加色（alpha 恒 1）──
+            '    vec2 rdNoise = texture2D(uRdMap, vRdUv).xy;',
+            '    vec2 rdUv = vRdWeight * (vBaseUv - rdNoise) + rdNoise;',
+            '    rdUv = rdUv * uTexScaleST * uRdStrength + vTexUv;',
+            '    vec4 rdTex = texture2D(uMap, rdUv);',
+            '    vec3 rdColor = rdTex.rgb * rdTex.a * uTint.rgb * uTint.a;',
+            '    float rdGray = dot(rdColor, vec3(0.300000012, 0.589999974, 0.109999999));',
+            '    float rdMask = uHasMask > 0.5 ? texture2D(uMask, vMaskUv).z : 1.0;',
+            '    rdGray *= rdMask;',
+            '    gl_FragColor = vec4(rdGray * vStartCol.rgb * vStartCol.a * uAlphe * vAlpha * fade, 1.0);',
+            '  } else {',
+          ]
+        : []),
+      '    vec4 tex = texture2D(uMap, vTexUv);',
+      '    if (uAdditive > 0.5) {',
+      // ── UVliudong：mask 的 rgb 塑形 + 预乘 + 加色 + alpha 恒 1 ──
+      '      vec3 maskRgb = uHasMask > 0.5',
+      '        ? texture2D(uMask, vMaskUv).rgb : vec3(1.0);',
+      '      vec3 c = maskRgb * tex.rgb;',
+      // uTint（材质 `_TintColor` 等）先乘进 rgb 与 alpha，再预乘 —— 与 Unity 片元
+      // `(2 × vertexColor) × tex × _TintColor` 的乘法顺序无关，但缺省 (1,1,1,1) 时逐位不变。
+      '      float a = tex.a * vStartCol.a * uTint.a;',
+      // Unity Legacy 粒子 shader 把加色 alpha 截断到 1（`SV_Target0.w = clamp(w, 0, 1)`）：
+      // 只有 tint 的 alpha 超过 1（材质 `_TintColor.a > 0.5`）时才可能触发。
+      '      if (uTint.a > 1.0) { a = min(a, 1.0); }',
+      '      c *= vStartCol.rgb * uTint.rgb;',
+      '      c *= a;',
+      '      c *= uAlphe;',
+      ...(mask02Any
+        ? [
+            // UVliudong: mask02.x 乘在预乘完成后的最终 rgb 上，alpha 恒 1。
+            '      c *= uHasMask02 > 0.5',
+            '        ? texture2D(uMask02, vMask02Uv).x : 1.0;',
+          ]
+        : []),
+      '      gl_FragColor = vec4(c * vAlpha * fade, 1.0);',
+      '    } else {',
+      // ── UVliudong_Blended / UVliudong_Blended02：mask 的 x 塑形 + 真实 alpha ──
+      '      float m = uHasMask > 0.5 ? texture2D(uMask, vMaskUv).x : 1.0;',
+      ...(mask02Any
+        ? [
+            // Blended02: mask02.x 只乘 alpha（rgb 保持原样），与反编译 GLSL 一致。
+            '      float m02 = uHasMask02 > 0.5',
+            '        ? texture2D(uMask02, vMask02Uv).x : 1.0;',
+          ]
+        : []),
+      '      vec3 c = tex.rgb * m * vStartCol.rgb * uTint.rgb * uAlphe;',
+      ...(mask02Any
+        ? [
+            '      float a = m * m02 * tex.a * vStartCol.a * uTint.a * uAlphe;',
+          ]
+        : ['      float a = m * tex.a * vStartCol.a * uTint.a * uAlphe;']),
+      '      gl_FragColor = vec4(c, a * vAlpha * fade);',
+      '    }',
+      ...(raodongAny ? ['  }'] : []),
+      ...(this.dissolveOn ? ['  }'] : []),
       '}',
     ].join('\n');
 
@@ -4131,10 +4646,47 @@ export class ParticleAnimator {
           uAdditive: { value: this.trailBlendAdd ? 1 : 0 },
         }
       );
-      if (this.mask02On) {
-        // `trail` 独立材质槽不消费主材质的 `_mask02`；同一 shader 里关掉采样。
-        trailUniforms.uMask02 = { value: WHITE_1X1 };
-        trailUniforms.uHasMask02 = { value: 0 };
+      if (mask02Any) {
+        // `trail` 独立材质槽使用自己的 `_mask02`；没有该槽时关闭采样。
+        if (this.trailMask02On) {
+          trailUniforms.uMask02 = { value: trailMask02Texture || WHITE_1X1 };
+          trailUniforms.uHasMask02 = { value: 1 };
+        } else {
+          trailUniforms.uMask02 = { value: WHITE_1X1 };
+          trailUniforms.uHasMask02 = { value: 0 };
+        }
+      }
+      if (raodongAny) {
+        if (this.trailRaodongOn) {
+          trailUniforms.uRdMap = {
+            value: trailRaodongTexture || trailTexture || texture,
+          };
+          trailUniforms.uRdMode = { value: this.trailBlendAdd ? 1 : 2 };
+          trailUniforms.uTime = uTimeUniform as { value: number };
+          trailUniforms.uRdRotater = { value: this.trailRdRotater };
+          trailUniforms.uRdDrift = {
+            value: new THREE.Vector2(this.trailRdDriftX, this.trailRdDriftY),
+          };
+          trailUniforms.uRdUvScale = {
+            value: new THREE.Vector2(this.trailRdScaleX, this.trailRdScaleY),
+          };
+          trailUniforms.uRdUvOffset = {
+            value: new THREE.Vector2(this.trailRdOffX, this.trailRdOffY),
+          };
+          trailUniforms.uRdStrength = { value: this.trailRdStrength };
+          trailUniforms.uRdQuse = { value: this.trailRdQuse };
+          trailUniforms.uRdPower = { value: this.trailRdPower };
+          trailUniforms.uTexScaleST = {
+            value: new THREE.Vector2(this.trailTexScaleX, this.trailTexScaleY),
+          };
+        } else {
+          trailUniforms.uRdMap = { value: tMap };
+          trailUniforms.uRdMode = { value: 0 };
+        }
+      }
+      if (this.dissolveOn) {
+        // Trail material is not a dissolve material; disable main's dissolve path.
+        trailUniforms.uDissolve = { value: 0 };
       }
       trailMaterial = new THREE.ShaderMaterial({
         uniforms: trailUniforms,
@@ -4298,6 +4850,7 @@ export class ParticleAnimator {
           active: false,
           pendingDt: null,
           parent: null,
+          parentDead: false,
         });
       }
       this.subPools.push({
@@ -4419,7 +4972,23 @@ export class ParticleAnimator {
     this.subEmitterMainT = null;
   }
 
-  /** 父粒子在 `pr` 处的当前渲染尺寸（世界单位，含 Size over Lifetime）。 */
+  /**
+   * 父粒子在 `pr` 处的当前**本地/prefab 单位**尺寸（含 Size over Lifetime 倍率）。
+   *
+   * Unity 2022.3.62f2 `InheritProbe.cs`（2026-12-29，本机探针）实测：
+   *   parentScale=(1,1,1) / (2,1,1) / (3,3,1)，childScale=(1,1,1)/(2,1,1)/(5,1,1)，
+   *   parent startSize=10、child startSize=4、`InheritSize` ⇒ 子粒子
+   *   `startSize/GetCurrentSize` 恒为 **40 = 4 × 10**（与父/子 Transform 缩放无关；
+   *   父粒子自己的 `GetCurrentSize` 也恒为 10，不含 lossyScale）。
+   * 因此 inherit 倍率 = 父粒子**本地粒子尺寸**（本引擎 `p.sizeLocalX/Y * sizeOverLifetime`），
+   * 不含父 `localScale`（Unity Transform 缩放）也不含父 `unitScale`（引擎全局单位换算）；
+   * 子实例再乘自己的 `startSize × child localScale × child unitScale` 一次。
+   * Ennis_S3 `fx_chat_trail0`（localScale .209182/unitScale 1.874324/startSize 300）
+   * × `SubEmitter0`（localScale 37.5/unitScale 1.870232/startSize .02）按此公式推导：
+   *   新（Unity 口径）：.02 × 300 × 37.5 × 1.870232 = 420.802（150 分支 210.401）
+   *   旧（世界尺寸口径，多乘父 localScale×unitScale=0.392）：164.986（150 分支 82.493）
+   * 旧值与本 probe 不符（2.55× 偏差来自把父 Transform/unit 换算当成了粒子尺寸）。
+   */
   private parentSizeAt(p: Particle, pr: number): [number, number] {
     const c = this.cfg;
     const useSize = !!(c.sizeModule && c.sizeModule.enabled);
@@ -4430,7 +4999,12 @@ export class ParticleAnimator {
       useSize && this.sizeSepY
         ? lifeMul(this.sizeSepY, pr, mixFor(p.vmix, MIX_SIZE_Y))
         : sm;
-    return [p.sizeX * sm, p.sizeY * smY];
+    // Use the parent's **local/prefab-unit** current size: sub-emitter
+    // instances have their own localScale/unitScale (and perspective bakes a
+    // different unitScale per z), so multiplying world sizes double-counts
+    // the parent scale. Multiply child local startSize by parent local size,
+    // then each system applies its own localScale×unitScale once.
+    return [p.sizeLocalX * sm, p.sizeLocalY * smY];
   }
 
   /** 把父粒子的继承位快照成一个纯值对象；没有继承位 ⇒ null。 */
@@ -4449,6 +5023,23 @@ export class ParticleAnimator {
       return null;
     }
     const size = pool.inheritSize ? this.parentSizeAt(p, pr) : [1, 1];
+    /**
+     * Sub-emitter inheritance semantics:
+     *  · size: parent **local particle current size** (p.sizeLocalX/Y ×
+     *    SizeOverLifetime, no parent transform localScale / unitScale) —
+     *    backed by Unity 2022.3.62f2 InheritProbe.cs (2026-12-29): child
+     *    startSize = childStart(4) × parentSize(10) = 40 independent of
+     *    parent/child Transform scales; child applies its own localScale ×
+     *    unitScale once (see parentSizeAt). No game-level Ennis_S3 golden
+     *    exists; Ennis_S3 numbers are checked against this Unity formula.
+     *  · color: parent immutable startColor (p.sc), NOT a ColorModule-over-
+     *    lifetime evaluated current color (approximation documented here);
+     *  · rotation: parent screen roll (`p.rot`) only, not full 3D orientation
+     *    (sub-emitter particles have no exported Euler frame);
+     *  · lifetime: child life × (1 - parentAge/parentLife), 0.05s floor;
+     *  · duration: parent normalized age, matching the 2022.3 probe where
+     *    MainModule curves sample the parent age/life ratio.
+     */
     let durationFrac: number | undefined;
     if (pool.inheritDuration) {
       // Unity 2022.3 实测所有子发射器 MainModule 曲线都按父粒子归一化寿命采样；
@@ -4481,7 +5072,7 @@ export class ParticleAnimator {
     remainingDt: number | null,
     onlyPoolIndex?: number
   ): void {
-    if (!budget || !this.subPools.length) {
+    if (!budget || !this.subPools.length || this.hostEmitStopped) {
       return;
     }
     const pr =
@@ -4605,6 +5196,7 @@ export class ParticleAnimator {
         return;
       }
       child.setSubEmitterBindings(this.subBindings, this.subFactory!);
+      child.subInstance = true;
       slot.animator = child;
     }
     const child = slot.animator;
@@ -4612,6 +5204,8 @@ export class ParticleAnimator {
     slot.active = true;
     slot.pendingDt = remainingDt;
     slot.parent = p;
+    slot.parentDead = false;
+    child.subEmitStopped = false;
     const pw = this.parentParticleWorldOffset(p);
     child.mesh.position.set(
       this.mesh.position.x + pw[0],
@@ -4639,19 +5233,52 @@ export class ParticleAnimator {
           continue;
         }
         const child = slot.animator;
+        let mdx = 0;
+        let mdy = 0;
         if (slot.parent) {
-          const pw = this.parentParticleWorldOffset(slot.parent);
-          const nx = this.mesh.position.x + pw[0];
-          const ny = this.mesh.position.y + pw[1];
-          const dx = nx - child.mesh.position.x;
-          const dy = ny - child.mesh.position.y;
-          if (dx !== 0 || dy !== 0) {
-            child.mesh.position.x = nx;
-            child.mesh.position.y = ny;
-            // World 子粒子坐标保持世界定点：发射器移动时反向补偿旧粒子
-            // （与 update() 的 emitter motion 跟踪同语义），新粒子沿父路径发射。
-            child.applyEmitterMotion(dx, dy);
+          // Unity 2022.3 P1Probe: sub-emitter child particles stay at their
+          // world birth positions along the parent trajectory while the
+          // emitter transform follows the parent particle. When the parent
+          // particle is removed (death / ring replacement) stop emitting but
+          // keep the already-emitted child particles fading naturally.
+          if (this.particles.indexOf(slot.parent) < 0) {
+            slot.parent = null;
+            slot.parentDead = true;
+            child.emitterMotionDx = 0;
+            child.emitterMotionDy = 0;
+            // If the sub-emitter was triggered by the death event in this
+            // very frame, let its first update run (burst/MainModule curves
+            // at pr=1); stop emission from the next frame on.
+            if (slot.pendingDt === null) {
+              child.subEmitStopped = true;
+            }
+          } else {
+            const pw = this.parentParticleWorldOffset(slot.parent);
+            const nx = this.mesh.position.x + pw[0];
+            const ny = this.mesh.position.y + pw[1];
+            const dx = nx - child.mesh.position.x;
+            const dy = ny - child.mesh.position.y;
+            if (dx !== 0 || dy !== 0) {
+              child.mesh.position.x = nx;
+              child.mesh.position.y = ny;
+              // Sub-emitter particles behave world-fixed relative to the
+              // moving parent path (verified by Unity P1Probe, including
+              // child simulationSpace=Local); force world motion compensation.
+              child.applyEmitterMotion(dx, dy, true);
+              mdx = dx;
+              mdy = dy;
+            }
           }
+        }
+        if (slot.parentDead && slot.pendingDt === null) {
+          child.subEmitStopped = true;
+        }
+        if (mdx !== 0 || mdy !== 0) {
+          // Feed the parent-particle displacement into rateOverDistance
+          // (sub-emitter children follow the parent => distance emission along
+          // the parent path; fixes QingDai_S2 fx_touch2_shan/bao/sui).
+          child.emitterMotionDx += mdx;
+          child.emitterMotionDy += mdy;
         }
         const childDt =
           slot.pendingDt === null ? dt : Math.min(dt, slot.pendingDt);
@@ -4751,10 +5378,24 @@ export class ParticleAnimator {
      *  把 NaN 静默写进顶点缓冲，表现为"粒子整体消失却无任何报错"。 */
     const sizeK = Number.isFinite(c.sizeScale) ? (c.sizeScale as number) : 1;
     /**
-     * `InheritDuration`：子实例的 MainModule 曲线按父系统归一化 `age/duration`
-     * 采样；无该继承位 / 普通粒子维持旧口径（t=0，逐位不变）。
+     * MainModule 曲线采样时间（2026-12-29）：
+     *   · 子实例：按父粒子归一化寿命（`subEmitterMainT`，Unity 探针口径）；
+     *   · 普通粒子：按**发射时刻的系统归一化周期时间**采样 —— Start
+     *     Lifetime/Speed 的 Curve/TwoCurves 在发射时求值，不是冻结在 t=0。
+     *     looping 按 `cycleSec` 取模（每周期重走曲线），非循环钳在 [0,1]；
+     *     时间以 `startDelay` 后的发射时钟为 0（与发射窗口 `emitTime` 同口径）。
+     *     TwoConstants/TwoCurves 的逐粒子随机系数仍由 `spawnValue` 在出生时抽一次。
      */
-    const mainT = this.subEmitterMainT !== null ? this.subEmitterMainT : 0;
+    let mainT: number;
+    if (this.subEmitterMainT !== null) {
+      mainT = this.subEmitterMainT;
+    } else {
+      const cyc = Math.max(0.01, c.cycleSec);
+      const rel = (birthTime - this.startDelayVal) / cyc;
+      mainT = this.effectiveLooping()
+        ? modPos(rel, 1)
+        : Math.min(1, Math.max(0, rel));
+    }
 
     const baseLife = Math.max(0.05, spawnValue(c.startLifetime, r, mainT));
     /**
@@ -4767,7 +5408,7 @@ export class ParticleAnimator {
       : baseLife;
     let sizeA = spawnValue(c.startSize, r, mainT);
     let sizeB = c.size3D ? spawnValue(c.startSizeY, r, mainT) : sizeA;
-    /** P5-b Inherit Size：乘以父粒子的当前有效尺寸（世界单位；见 parentSizeAt） */
+    /** P5-b Inherit Size：乘以父粒子的当前本地/prefab 单位尺寸（见 parentSizeAt / Unity InheritProbe） */
     if (this.inherited) {
       sizeA *= this.inherited.sizeX;
       sizeB *= this.inherited.sizeY;
@@ -4860,6 +5501,22 @@ export class ParticleAnimator {
         !!(this.rotSepX || this.rotSepY);
     }
 
+    /** LimitVelocity magnitude：常量/TwoConstants 出生抽一次；TwoCurves 出生抽 mix、曲线逐帧求值 */
+    let clampLimitVal = 0;
+    let clampMixVal = 0;
+    if (c.clamp.enabled) {
+      const cmm = c.clamp.magnitude;
+      const cmode =
+        cmm && Number.isFinite(cmm.mode) ? Math.floor(cmm.mode) : 0;
+      if (cmode === 2 && cmm) {
+        clampMixVal = r.next();
+        const cv = lifeMul(cmm, 0, clampMixVal);
+        clampLimitVal = (Number.isFinite(cv) ? cv : 0) * s * u;
+      } else {
+        clampLimitVal = spawnValue(cmm, r) * s * u;
+      }
+    }
+
     const p: Particle = {
       x: 0,
       y: 0,
@@ -4872,7 +5529,17 @@ export class ParticleAnimator {
       // 最终显示尺寸 = 初始大小 × localScale × 世界换算 × 人工尺寸系数
       sizeX: sizeA * s * u * sizeK,
       sizeY: sizeB * s * u * sizeK,
+      // Mesh particles with 3D vertices also scale local Z by startSizeZ
+      // (Unity Mesh renderer uses startSizeX/Y/Z when size3D=true; legacy 2D
+      // meshes never read this). Sampled AFTER all existing spawn RNG draws
+      // (shape/trail below), and constant/TwoConstants-equal curves consume
+      // NO RNG, so Ennis_S4/Lilyiro_S5 and old configs keep their old RNG
+      // stream (see the deferred block after trail initialization).
+      sizeZ: sizeA * s * u * sizeK,
       sizeLocalX: sizeA * sizeK,
+      sizeLocalY: sizeB * sizeK,
+      trailWidthMix: 0,
+      tiltFromAlign: false,
       /** P5-b Inherit Rotation：父粒子的屏幕旋角直接加到子粒子的出生朝向上 */
       rot: rotDeg * DEG2RAD + (this.inherited ? this.inherited.rot : 0),
       txx,
@@ -4884,9 +5551,8 @@ export class ParticleAnimator {
       tiltOn,
       tiltLocal: tiltOn && this.hasNq && this.rAlignLocal,
       ringPaused: false,
-      clampLimit: c.clamp.enabled
-        ? spawnValue(c.clamp.magnitude, r) * s * u
-        : 0,
+      clampLimit: clampLimitVal,
+      clampMix: clampMixVal,
       /**
        * UV 序列帧的帧偏移：出生时取一次。
        * 若 `frameOverTime` 是随机两常量（qiqiu）⇒ 这颗粒子**终生**停在这一帧（黄或粉）；
@@ -5132,49 +5798,82 @@ export class ParticleAnimator {
      * 与 Lilyiro_S3 `particle1` 的斜四元数）。仅旋转在屏幕内的节点（绕 Z / 180°Y）
      * 保持旧 2D 圆盘族路径逐位不变。
      */
+    /**
+     * ShapeModule arc helper (Unity `ShapeModule.arc` / `arcMode` /
+     * `arcSpeed`, verified with Unity 2022.3.62f2 P1Probe):
+     *   · 0 Random      → uniform random angle in [0, arc)
+     *   · 1 Loop        → angle = (t·speed·360°) mod arc
+     *   · 2 PingPong    → triangle wave over [0, arc] with period 2·arc
+     *   · 3 BurstSpread → evenly spaced by emission index in the batch
+     * Loop/PingPong use the system emission time `birthTime` (Unity at t=0 and
+     * speed=1 advances 360°/s, wrapped to the arc); they consume no RNG.
+     */
+    const shapeArcDeg =
+      sh && sh.enabled && Number.isFinite(Number(sh.arc))
+        ? Number(sh.arc)
+        : 360;
+    const shapeArcMode =
+      sh && sh.enabled && Number.isFinite(Number(sh.arcMode))
+        ? Math.floor(Number(sh.arcMode))
+        : 0;
+    const shapeArcSpeed =
+      sh && sh.enabled && Number.isFinite(Number((sh as any).arcSpeed))
+        ? Number((sh as any).arcSpeed)
+        : 1;
+    const arcPhi = (): number => {
+      if (shapeArcMode === 3) {
+        return (
+          (this.emittedInBatch / Math.max(1, this.batchCount)) *
+          (shapeArcDeg || 0) *
+          DEG2RAD
+        );
+      }
+      if (shapeArcMode === 1 || shapeArcMode === 2) {
+        if (!(shapeArcDeg > 1e-9)) {
+          return 0;
+        }
+        const raw = birthTime * shapeArcSpeed * 360;
+        if (shapeArcMode === 1) {
+          return modPos(raw, shapeArcDeg) * DEG2RAD;
+        }
+        const span = 2 * shapeArcDeg;
+        let p = modPos(raw, span);
+        if (p > shapeArcDeg) p = span - p;
+        return p * DEG2RAD;
+      }
+      return r.next() * (shapeArcDeg || 0) * DEG2RAD;
+    };
     const nqOutOfPlane =
       useNq && (Math.abs(this.nbzX) > 1e-6 || Math.abs(this.nbzY) > 1e-6);
-    if ((st === 0 || st === 2) && nqOutOfPlane) {
+    if (st === 0 || st === 2) {
       /**
-       * ── 3D 球族（Sphere 0 / Hemisphere 2）：倾斜节点按真实三维体采样（2026-12-26）──
+       * ── 3D sphere family: Sphere(0) / Hemisphere(2) (+ obsolete shell
+       * aliases) — true 3D volume/shell sampling projected through the node
+       * quaternion / shape rotation ──
        *
-       * Unity 2022.3 实测（`ParticleProbe4` + `AuroraStarProbe`）：
-       *   · `Sphere(0)`：球体内体积均匀取点，方向 = 从球心沿采样方向的**三维单位**向量；
-       *   · `Hemisphere(2)`：同一球体的 **本地 z ≥ 0** 半边（probe：z=0..+0.976），
-       *     方向同样是三维径向单位向量。**不是**本地 XY 平面上的圆盘。
-       *
-       * 旧实现在圆盘族分支里把 Sphere/Hemisphere 一律按本地 XY 平面圆盘采样：仅当
-       * 节点本地 XY 面正对屏幕时才**不至于投影塌陷**（面积均匀圆盘/未缩短的速度仍
-       * 只是旧 2D 兼容口径，并非完整三维语义；平面节点继续走旧支以保既有产物零回归）。
-       * 节点四元数把本地 Z 轴转进屏幕时（Aurora_S3 `star`：
-       * `nodeQuat=[0,-√2/2,-√2/2,0]`，本地 Z → 屏幕 +Y），2D 圆盘被压成**一条水平线**
-       * —— 火花的半球爆散挤成一条横线（用户报告的"左上角横着展开的多色粒子"）。
-       * 倾斜时按三维取样再经 `nodeQuat` 投影到屏幕（与 Box/Cone 的 `nodeQuat` 路径同口径）。
-       *
-       * 半径厚度按**体积**均匀：`ρ = R·((1−th)³ + u·(1−(1−th)³))^(1/3)`
-       * （Probe4：th=1 时 r<0.5 占 13% ≈ 0.5³；而圆盘的面均匀 √u 会是 25%）。
-       * `arcMode === 3`（BurstSpread）沿用圆盘族已定案的口径：`ρ ≡ rad`（不看厚度、
-       * 不抽半径 RNG，`chexiang` 摩天轮靠这条），只把方位角按批次均布。
-       * 方向抽签 = 球面均匀立体角（`uz` 在 [0,1] 半球 / [-1,1] 全球均匀），
-       * Φ 仍遵循 `arc / arcMode`。方向**不乘** `m_Scale`（沿用圆盘族 2D 口径；当前
-       * 非等比缩放的倾斜球 startSpeed 均为 0，若将来有速度再按 Unity 实测校准）。
+       * Unity 2022.3.62f2 probes (ParticleProbe4 + P1Probe/AuroraStar):
+       *   · Sphere: uniformly fills the 3D ball; Hemisphere: local z ≥ 0 half;
+       *   · radiusThickness: 0 = surface shell, 1 = full volume (volume-uniform
+       *     CDF ρ = R·((1−th)³ + u·(1−(1−th)³))^(1/3));
+       *   · direction = radial 3D unit vector through the (scaled) sample;
+       *   · m_Scale scales each axis (including coefficients implied by
+       *     boxX/boxY/boxZ); shape Euler Z→X→Y and nodeQuat project to screen;
+       *   · arc/arcMode/arcSpeed (including Loop / PingPong) restrict azimuth.
+       * The old flat-node 2D disk approximation was wrong even for unrotated
+       * nodes (its projected radial density was area-uniform instead of the
+       * volume-uniform 3D ball); Circle remains the flat 2D family below.
        */
-      const rad = sh.radius || 0; // prefab 本地单位（后面统一乘 s*u）
-      let phi3: number;
+      const rad = sh.radius || 0; // prefab local units (scaled by s*u later)
       let rho3: number;
-      if (sh.arcMode === 3) {
-        phi3 =
-          (this.emittedInBatch / Math.max(1, this.batchCount)) *
-          (sh.arc ?? 360) *
-          DEG2RAD;
+      if (shapeArcMode === 3) {
         rho3 = rad;
       } else {
         const th3 = Math.min(1, Math.max(0, sh.radiusThickness ?? 1));
         const lo3 = 1 - th3;
-        rho3 =
-          rad * Math.cbrt(lo3 * lo3 * lo3 + r.next() * (1 - lo3 * lo3 * lo3));
-        phi3 = r.next() * (sh.arc ?? 360) * DEG2RAD;
+        const lo3c = lo3 * lo3 * lo3;
+        rho3 = rad * Math.cbrt(lo3c + r.next() * (1 - lo3c));
       }
+      const phi3 = arcPhi();
       const uz3 = st === 2 ? r.next() : r.next() * 2 - 1;
       const sinT3 = Math.sqrt(Math.max(0, 1 - uz3 * uz3));
       const ux3 = Math.cos(phi3) * sinT3;
@@ -5185,95 +5884,73 @@ export class ParticleAnimator {
       const lx3 = ux3 * rho3 * scX + (rpa > 0 ? rpx : 0);
       const ly3 = uy3 * rho3 * scY + (rpa > 0 ? rpy : 0);
       const lz3 = uz3 * rho3 * scZ + (rpa > 0 ? rpz : 0);
-      const q3 = placeNq(lx3, ly3, lz3);
-      p.x = q3.x * s * u;
-      p.y = q3.y * s * u;
-      p.z = q3.z * s * u;
+      if (useNq) {
+        const q3 = placeNq(lx3, ly3, lz3);
+        p.x = q3.x * s * u;
+        p.y = q3.y * s * u;
+        p.z = q3.z * s * u;
+      } else if (hasShape3D) {
+        const q3 = placeWorldShape3(lx3, ly3, lz3);
+        p.x = q3.x;
+        p.y = q3.y;
+        p.z = q3.z;
+      } else {
+        const rr3 = rotVec(lx3, ly3, rot);
+        p.x = offX + rr3.x * s * u;
+        p.y = offY + rr3.y * s * u;
+        p.z = lz3 * s * u;
+      }
       p.localRot = rot;
       const spd3 = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
-      const d3 = dirNq(ux3, uy3, uz3);
-      p.vx = d3.x * spd3;
-      p.vy = d3.y * spd3;
-      p.vz = d3.z * spd3;
-    } else if (st === 10 || st === 0 || st === 2) {
+      // radial unit direction through the m_Scale-scaled sample (scale=1 =>
+      // identical to the previous (ux,uy,uz) unit vector).
+      let dx3 = ux3 * scX;
+      let dy3 = uy3 * scY;
+      let dz3 = uz3 * scZ;
+      const dl3 = Math.sqrt(dx3 * dx3 + dy3 * dy3 + dz3 * dz3);
+      if (dl3 > 1e-9) {
+        dx3 /= dl3;
+        dy3 /= dl3;
+        dz3 /= dl3;
+      } else {
+        dx3 = ux3;
+        dy3 = uy3;
+        dz3 = uz3;
+      }
+      if (useNq) {
+        const d3 = dirNq(dx3, dy3, dz3);
+        p.vx = d3.x * spd3;
+        p.vy = d3.y * spd3;
+        p.vz = d3.z * spd3;
+      } else if (hasShape3D) {
+        const d3 = dirWorldShape3(dx3, dy3, dz3);
+        p.vx = d3.x * spd3;
+        p.vy = d3.y * spd3;
+        p.vz = d3.z * spd3;
+      } else {
+        const dxy3 = rotVec(dx3, dy3, rot);
+        p.vx = dxy3.x * spd3;
+        p.vy = dxy3.y * spd3;
+        p.vz = dz3 * spd3;
+      }
+    } else if (st === 10) {
       /**
-       * ── 圆盘族：`Circle(10)` / `Sphere(0)` / `Hemisphere(2)`（+ 已折叠的 shell 变体）──
-       *
-       * ⚠️ 仅限**本地 XY 面正对屏幕**的节点（`nqOutOfPlane === false`，含无 `nodeQuat`
-       * 的旧路径）走本支的平面圆盘采样；倾斜节点上的 Sphere/Hemisphere 已由上一条
-       * 3D 分支处理（否则 2D 圆盘会被投影成一条线）。
-       *
-       * ★★ 为什么三者在 2D 里共用一支（2026-10-16，P1「补形状族」）：
-       *
-       *   ① **属性集本来就相同** —— Unity 手册原文 *"Sphere, Hemisphere, and Circle have the
-       *      same properties."*（Radius / Radius Thickness / Arc…）。`ShapeModuleUI.cs` 里
-       *      这两支 case 的字段列表也逐字一致。
-       *   ② **正交投影下位置分布完全相同** —— 半球 `{ρ ≤ R, z ≥ 0}` 投影到 XY 面仍是
-       *      半径 R 的**整圆盘**（`(x,y)` 的投影区域与整球一致）；均匀球面/半球面/圆盘的
-       *      投影密度也都取 `radiusThickness` 的支撑区间 `[R(1−t), R]`。⇒ 位置口径**无差别**，
-       *      差别只在"方向"（下条），而 2D 下 z 分量被丢弃 ⇒ 连方向也一致。
-       *      （本引擎的 ρ 口径见 `src/config.type.ts` 的 `radiusThickness` 注释：`ρ = R(1 − t + t·√u)`。）
-       *   ③ 因此当年"Sphere / Hemisphere 落到锥形兜底分支"是**纯粹的错路**：位置碰巧同式，
-       *      但会额外吃到锥形的方向发散（`angle` 对球/半球根本不在 UI 里，
-       *      是序列化残留）与锥形的轴向位移。全包普查：`Sphere` 启用 1163 支、`Hemisphere` 535 支
-       *      （第 3 / 第 5 大形状族），误伤的规模不小。
-       *
-       * ★ 方向 = **径向**（本地方位角 φ 所在方向）：
-       *   Unity 手册逐字 *"a Sphere emits particles **outward in all directions**"*、
-       *   *"Hemisphere — Uniform emission in all directions on one side of a plane"*、
-       *   *"Circle — The particles move **only in the plane of the circle**"*；
-       *   三方实现一致：Cocos `sphereEmit/hemisphereEmit/circleEmit` 都写
-       *   `Vec3.normalize(dir, pos)`、feng3d `ParticleSystemShapeCircle` 写
-       *   `dir = (cos a, sin a, 0)`（**单位**方向，不带半径 ⇒ `startSpeed` 量级不变）。
-       *   ⚠️ 与锥形分支的 `tan(dev)=tan(angle)·(ρ/ρ_max)` 方向口径**不冲突**：
-       *     那条只针对 Cone/ConeVolume；本支是
-       *     新增形状的**首次**实现，且三个产物里圆盘族的 `startSpeed` **全为 0**
-       *     （`chexiang` / `yuan_glow` / `fx_chat_*` 逐条核过）⇒ 对已发布产物零影响。
-       *
-       * ★ 位置取值仍**由 `arcMode` 分流**（不是一律均布）：
-       *   Unity `ParticleSystemShapeMultiModeValue`：0 = Random / 1 = Loop /
-       *   2 = Ping-Pong / **3 = BurstSpread**。
-       *   · `arcMode = 3`（BurstSpread）⇒ 粒子沿弧**均布**，相位取**本批次发射序号**
-       *     （chexiang 0.04° / chexiang(1) 16.04° → 两组轿厢正好错开 16.00°）。官方原文
-       *     *"Burst Spread mode distributes particle generation evenly around the shape…
-       *      best used with burst emissions."*
-       *     ⚠️ 本支**沿用**既有实现"均布时不看 `radiusThickness`、直接落在圆周上"
-       *     （`chexiang` 的 config 没带 `radiusThickness` ⇒ 引擎缺省 1，若改成按厚度铺开
-       *      **摩天轮 10 节轿厢就会散进圆面**、已验收画面被破坏）⇒ 刻意保留，见 `src/config.type.ts` 的 `shape` 注释。
-       *   · 其余（**0 = Random** 等）⇒ 在**弧内随机**取角；半径由 `radiusThickness` 决定
-       *     （0 = 只从外缘、1 = 铺满）。官方原文 *"Radius Thickness: The proportion of the
-       *     volume that emits particles. A value of 0 emits particles from the outer surface…
-       *     1 … the entire volume."*
-       *
-       * ★★ 2026-10-13 修正（蝶语吟花 `yuan_glow`「超亮光圈」的根因）：
-       *   旧实现**无视 `arcMode`**、type=10 一律走 BurstSpread 均布，而相位取自
-       *   `emittedInBatch / batchCount` —— `rateOverTime` 连续发射路径会把
-       *   `batchCount` 钉成 1、`emittedInBatch` 钉成 0（见本文件"连续发射"段）
-       *   ⇒ 角度**恒为 0** ⇒ 10 颗粒子全部堆在节点右侧 `+radius` 处，加法混合叠成一个
-       *   位置固定、常亮的巨大光斑。而 `yuan_glow` 的实际参数是 `arcMode = 0`（Random），
-       *   游戏里应是「画面左右随机位置闪烁的几个淡光圈」。
-       *
-       * `m_Scale`（config 里的 `boxX/boxY`）对圆盘族是**发射器的各轴缩放** ⇒ 可把圆形
-       * 发射区拉成椭圆（`yuan_glow` 是 (1.5, 0.5)：x 半径 839 / y 半径 280 世界单位，
-       * 横向正好铺满整幅画面，与实录取景吻合）。缺省 1 ⇒ 正圆。
+       * ── Circle(10) (+ obsolete CircleEdge alias): flat 2D circle in the
+       * local XY plane; direction stays in that plane (Unity: "particles move
+       * only in the plane of the circle"). Sphere/Hemisphere moved to the 3D
+       * branch above.
        */
       const rad = sh.radius || 0; // **prefab 本地单位**（后面统一乘 s*u）
-      let phi: number;
       let rho: number;
-      if (sh.arcMode === 3) {
-        phi =
-          (this.emittedInBatch / Math.max(1, this.batchCount)) *
-          (sh.arc ?? 360) *
-          DEG2RAD;
+      if (shapeArcMode === 3) {
         rho = rad;
       } else {
         // Radius Thickness：0 = 外表面、1 = 整个体积；其间按面积比例
         // （与锥形分支同一口径：th=1 ⇒ ρ = R·√u 面积均匀；th=0 ⇒ ρ ≡ R 只在圆周）
         const th10 = Math.min(1, Math.max(0, sh.radiusThickness ?? 1));
         rho = rad * (1 - th10 + th10 * Math.sqrt(r.next()));
-        // 弧内随机（官方 "Random: Unity generates particles randomly around the arc"）
-        phi = r.next() * (sh.arc ?? 360) * DEG2RAD;
       }
+      const phi = arcPhi();
       const cpx = Math.cos(phi) * rho * scX;
       const cpy = Math.sin(phi) * rho * scY;
       const rpx = rpaOff(scX);
@@ -5413,14 +6090,23 @@ export class ParticleAnimator {
       // `boxX/boxY` 是盒体全长（prefab 本地单位）；缺省按 Unity 默认 1，显式 0 保留。
       const bxL = shapeScale(sh.boxX);
       const byL = shapeScale(sh.boxY);
+      /**
+       * Box(5) is a true 3D volume: `m_Scale.z` (boxZ) is its depth. New
+       * decoder output always carries boxZ for Box; old configs without boxZ
+       * keep the legacy 2D plane sampling (and RNG sequence) bit-for-bit.
+       * Rectangle(18) stays a flat XY rectangle.
+       */
+      const boxZOn = st === 5 && sh.boxZ !== undefined;
+      const bzL = boxZOn ? shapeScale(sh.boxZ) : 0;
       const ox = (r.next() - 0.5) * bxL;
       const oy = (r.next() - 0.5) * byL;
+      const oz = boxZOn ? (r.next() - 0.5) * bzL : 0;
       const rpx = rpaOff(Math.abs(bxL));
       const rpy = rpaOff(Math.abs(byL));
-      const rpz = rpaOff(Math.abs(scZ));
+      const rpz = rpaOff(Math.abs(boxZOn ? bzL : scZ));
       const ox2 = rpa > 0 ? ox + rpx : ox;
       const oy2 = rpa > 0 ? oy + rpy : oy;
-      const oz2 = rpa > 0 ? rpz : 0;
+      const oz2 = rpa > 0 ? oz + rpz : oz;
       if (useNq) {
         const q = placeNq(ox2, oy2, oz2);
         p.x = q.x * s * u;
@@ -5435,7 +6121,7 @@ export class ParticleAnimator {
         const off = rotVec(ox2, oy2, rot);
         p.x = offX + off.x * s * u;
         p.y = offY + off.y * s * u;
-        if (rpa > 0) p.z = oz2 * s * u;
+        if (boxZOn || rpa > 0) p.z = oz2 * s * u;
       }
       p.localRot = rot;
       const spd = spawnValue(c.startSpeed, r, mainT) * s * u * spdMul;
@@ -5551,12 +6237,7 @@ export class ParticleAnimator {
       const inner = 1 - th17;
       const rr = dR * Math.sqrt(inner * inner + (1 - inner * inner) * r.next());
       const theta = r.next() * Math.PI * 2;
-      const phi =
-        sh.arcMode === 3
-          ? (this.emittedInBatch / Math.max(1, this.batchCount)) *
-            (sh.arc ?? 360) *
-            DEG2RAD
-          : r.next() * (sh.arc ?? 360) * DEG2RAD;
+      const phi = arcPhi();
       const cth = Math.cos(theta);
       const sth = Math.sin(theta);
       const cphi = Math.cos(phi);
@@ -5678,8 +6359,12 @@ export class ParticleAnimator {
        *      在 Unity 语义里它不是位移量（Base 的出生点就在原点平面），用它会把出生点推出画面。
        */
       const R = (sh.radius || 0) * s * u; // **近盘**半径（世界单位）
-      // Length = 锥长，仅 ConeVolume(8) 使用；Cone(4)/Base 下不参与几何
-      const H = (sh.length || 0) * s * u;
+      // Length = 锥长，仅 ConeVolume(8) 使用；Cone(4)/Base 下不参与几何。
+      // ShapeModule.m_Scale.z scales the cone's axial extent too when `boxZ`
+      // is present (old configs omit it => legacy scale 1).
+      const axialScale =
+        sh.boxZ !== undefined ? shapeScale(sh.boxZ) : 1;
+      const H = (sh.length || 0) * s * u * axialScale;
       const su = s * u;
       /** P3 守卫：`nodeQuat` 路径的本地坐标先把世界量除回 prefab 单位；s*u=0 时避免 0/0=NaN */
       const invSu = Math.abs(su) > 1e-12 && Number.isFinite(su) ? 1 / su : 0;
@@ -5750,12 +6435,7 @@ export class ParticleAnimator {
        *   `shapeXform()` 统一施加（先缩放、再旋转，与 Unity 的 `TRS` 顺序一致）；
        *   旧写法把 `nodeRotZ` 直接折进方位角，仅在 `m_Scale` 等比时才等价。
        */
-      const phi =
-        sh.arcMode === 3
-          ? (this.emittedInBatch / Math.max(1, this.batchCount)) *
-            (sh.arc ?? 360) *
-            DEG2RAD
-          : r.next() * (sh.arc ?? 360) * DEG2RAD;
+      const phi = arcPhi();
       const rpx = rpaOff(scX);
       const rpy = rpaOff(scY);
       const rpz = rpaOff(scZ);
@@ -5864,12 +6544,7 @@ export class ParticleAnimator {
       const th = Math.min(1, Math.max(0, sh.radiusThickness ?? 1));
       const radFrac = 1 - th + th * Math.sqrt(r.next());
       const rho = R * radFrac;
-      const phi =
-        sh.arcMode === 3
-          ? (this.emittedInBatch / Math.max(1, this.batchCount)) *
-            (sh.arc ?? 360) *
-            DEG2RAD
-          : r.next() * (sh.arc ?? 360) * DEG2RAD;
+      const phi = arcPhi();
       if (hasShape3D) {
         const rhoPre = (sh.radius || 0) * radFrac;
         const rpx = rpaOff(scX);
@@ -5927,7 +6602,12 @@ export class ParticleAnimator {
        * 3D-tilted `nodeQuat` (Lilyiro_S5 `hudie`) must use the quaternion
        * projection, otherwise the particle flies in the wrong screen direction
        * (up-right off the top-left corner instead of across the frame).
+       *
+       * The node's in-plane rotation must also reach `p.localRot`: the
+       * Velocity/Force module converts their local x/y through it even when no
+       * Shape module exists (24 particles in the shipped skins).
        */
+      p.localRot = nodeRotRad;
       if (useNq) {
         const d = dirNq(0, 0, 1);
         p.vx = d.x * spd;
@@ -6028,6 +6708,7 @@ export class ParticleAnimator {
     if (sh && sh.enabled && sh.alignToDirection === true) {
       const vlenA = Math.sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz);
       if (vlenA > 1e-9) {
+        p.tiltFromAlign = true;
         let lvx = p.vx / vlenA;
         let lvy = p.vy / vlenA;
         let lvz = p.vz / vlenA;
@@ -6185,7 +6866,16 @@ export class ParticleAnimator {
       p.trailLifeEff = Math.max(1e-4, this.trailLife * life);
       p.tstep = this.trailMinDist * s * u;
       /** 宽度与 `startSize` **同单位同缩放**（Unity：`sizeAffectsWidth=false` ⇒ 不被粒子尺寸乘） */
-      p.thw = (spawnValue(tv.width, r) * s * u) / 2;
+      if (tv.width && tv.width.mode === 2) {
+        // TwoCurves: draw the per-particle mix once (same one RNG draw that
+        // spawnValue used), then reuse it along the whole trail in
+        // trailWidthFactor().  Constant/length values stay bit-identical.
+        const wm = r.next();
+        p.trailWidthMix = wm;
+        p.thw = (lifeMul(tv.width, 0, wm) * s * u) / 2;
+      } else {
+        p.thw = (spawnValue(tv.width, r) * s * u) / 2;
+      }
       p.lx = p.x;
       p.ly = p.y;
       p.trail = [{ x: p.x, y: p.y, t: this.systemTime, u: 0 }];
@@ -6198,6 +6888,24 @@ export class ParticleAnimator {
       p.trB = this.trailInheritColor ? p.sc[2] : 1;
       p.trA = this.trailInheritColor ? p.sc[3] : 1;
       p.trBaseA = 1;
+    }
+
+    /**
+     * P1 mesh3D `startSizeZ`: sampled here (after shape/velocity/vmix/trail
+     * RNG draws) so existing random streams stay intact. Constant(mode0) and
+     * equal TwoConstants(a===b) consume no RNG at all — Ennis_S4 hudie*
+     * startSizeZ={mode:3,a:1,b:1} and Lilyiro_S5 {mode:0,a:1} therefore do not
+     * shift vmix/color/velocity streams compared to pre-P1 configs.
+     */
+    if (c.size3D && this.rMeshZ && c.startSizeZ) {
+      const szc = c.startSizeZ;
+      const val =
+        szc.mode === 3 && szc.a === szc.b
+          ? szc.a
+          : spawnValue(szc, r, mainT);
+      if (Number.isFinite(val)) {
+        p.sizeZ = val * s * u * sizeK;
+      }
     }
 
     /**
@@ -6215,7 +6923,12 @@ export class ParticleAnimator {
        */
       if (this.ringMode === 1 && p.age >= p.life) {
         p.age = p.life;
-        /** 出生帧剩余时间已越界 ⇒ 直接按末态停住（不抢占一帧模拟） */
+        /**
+         * 出生帧剩余时间 `spawnAge` 已超过粒子寿命时，age 钳在 life；同时把
+         * 出生帧模拟步长 `simDt` 钳到 `life`，避免超大 dt 的出生帧用超过自身
+         * 寿命的步长推进模块（位置/旋转一次多走；模块仿真本身仍继续）。
+         */
+        p.simDt = Math.min(p.simDt, p.life);
         p.ringPaused = true;
       } else if (this.ringMode === 2) {
         p.age = this.wrapRingAge(p.age, p.life);
@@ -6299,6 +7012,7 @@ export class ParticleAnimator {
       baseA: p.trBaseA,
       rdw: p.trRdw,
       cmix: mixFor(p.vmix, MIX_TRAIL_COLOR),
+      widthMix: p.trailWidthMix,
       headU: -p.trailDist,
     });
     // 固定顶点缓冲上限：超出的最旧 detached 轨迹按 FIFO 丢弃（工程侧安全阀）
@@ -6344,47 +7058,109 @@ export class ParticleAnimator {
   }
 
   /**
-   * 预热。
+   * Evaluate `EmissionModule.rateOverTime` at emission-clock time `emitTime`
+   * (seconds relative to `startDelay`). Non-constant modes:
+   *   · Curve ⇒ scalar × curve(t), t = normalized emission-cycle phase;
+   *   · TwoCurves ⇒ deterministic per-system random mix between both curves;
+   *   · TwoConstants ⇒ deterministic per-system random constant.
+   * Looping wraps t modulo 1 (curve restarts each cycle); non-looping clamps.
    *
-   * Unity 的 prewarm 语义是"像已经播了一个 `lengthInSec` 那样开始"，但本套数据的
-   * duration 只有 1.0 s，而 qiqiu 发射率 0.5/s、上限 7 颗 —— 1 秒连一颗都发不满，
-   * 显然不是设计意图（游戏里一进来就有几颗气球在飘）。
+   * ★ Deliberate approximation: for system-level emission (unlike per-particle
+   *   modules), Unity's TwoCurves/TwoConstants random blend is fixed **per
+   *   system** here, derived from the system seed via `mixForSeed` (not a
+   *   per-frame RNG draw, and it does not advance the particle RNG stream).
+   *   This keeps emission deterministic across frame rates and identical for
+   *   systems sharing a fixed randomSeed; no shipped system contradicts it.
+   */
+  private emissionRateAt(emitTime: number): number {
+    const c = this.cfg;
+    const mm = this.rateCurve;
+    if (!mm || this.rateMode === 0) {
+      return this.rateConst;
+    }
+    const cycle = Math.max(0.01, c.cycleSec);
+    let t = emitTime / cycle;
+    if (this.effectiveLooping()) {
+      t = modPos(t, 1);
+    } else {
+      t = Math.min(1, Math.max(0, t));
+    }
+    if (this.rateMode === 1) {
+      return lifeMul(mm, t);
+    }
+    if (this.rateMode === 2) {
+      return lifeMul(mm, t, this.rateMix);
+    }
+    if (this.rateMode === 3) {
+      return lifeMul(mm, 0, this.rateMix);
+    }
+    return this.rateConst;
+  }
+
+  /**
+   * 预热（Unity 语义，2026-12-29）。
    *
-   * 所以这里改成**模拟到稳态**：固定步长跑到粒子数达到 maxNumParticles，
-   * 或时间超过 min(30s, 2×最长寿命)。好处是确定性，且粒子的位置/速度都是
-   * 真实演化出来的（不像"随机给个初始寿命"那样凭空造）。
-   * ⚠️ 与 Unity 的确切 prewarm 实现有差异，如实标注。
+   * Unity `ParticleSystem.prewarm`：系统起播前就像已经运行了一个
+   * `lengthInSec`（= `cycleSec`）那样预演。这里用固定步长把 `step()` 正常推进
+   * `cycleSec` 秒（含 burst / rate / 发射相位 / 子发射器），预热结束时
+   * `systemTime = cycleSec`：粒子年龄分布、发射相位与下一周期起点一致。
+   *   · looping：周期相位从 cycleSec 继续（等价于第 1 周期起点）；burst 记账保留；
+   *   · 非循环：一个周期已播完，之后只让已发射粒子自然走完寿命（不再重发）；
+   *   · 子发射器：每个预热步重新给一份预算并推进已激活子实例（与多帧 update 同口径）。
+   * 旧实现「模拟到粒子数达到 maxNumParticles 或 30s」已删除。
    */
   private prewarm(): void {
     this.geometryDirty = true;
     const c = this.cfg;
-    const cap = c.maxNumParticles;
-    const maxLife = Math.max(
-      // prewarm 只用来估"预演多久"，取上界即可 ⇒ mix = 1（落在 max 侧）
-      lifeMul(c.startLifetime, 1, 1) || c.startLifetime.a,
-      c.startLifetime.b || 0
+    const rawCycle = Number(c.cycleSec);
+    if (!Number.isFinite(rawCycle) || rawCycle <= 0) {
+      console.warn(
+        '[particles] %s: prewarm 需要有限正的 cycleSec（lengthInSec），得到 %s；已跳过预热',
+        c.name,
+        c.cycleSec
+      );
+      this.groupAngle = 0;
+      return;
+    }
+    let cycle = rawCycle;
+    if (cycle > PREWARM_MAX_SEC) {
+      console.warn(
+        '[particles] %s: prewarm lengthInSec=%s 超过上限 %ss，已截断',
+        c.name,
+        rawCycle,
+        PREWARM_MAX_SEC
+      );
+      cycle = PREWARM_MAX_SEC;
+    }
+    const steps = Math.min(
+      PREWARM_MAX_STEPS,
+      Math.max(1, Math.ceil(cycle / PREWARM_DT))
     );
-    const limit = Math.min(
-      PREWARM_MAX_SEC,
-      Math.max(2 * Math.max(1, maxLife), 2)
-    );
-    let t = 0;
-    while (this.particles.length < cap && t < limit) {
-      /**
-       * P3：预热期间同样推进已触发的子发射器（每个 PREWARM_DT 重新发预算，
-       * 与"多帧 update"同一口径）——否则带 subEmitters 的系统开场子粒子缺席。
-       */
+    const dt = cycle / steps;
+    for (let i = 0; i < steps; i++) {
       const budget: SubEmitterBudget | undefined = this.subPools.length
         ? { remaining: SUB_EMITTER_SPAWN_BUDGET }
         : undefined;
-      this.step(PREWARM_DT, budget, 0);
+      this.step(dt, budget, 0);
       if (budget) {
-        this.updateActiveSubEmitters(PREWARM_DT, budget, 0);
+        this.updateActiveSubEmitters(dt, budget, 0);
       }
-      t += PREWARM_DT;
     }
-    // 预热只为"开场就有料"，不该把摩天轮提前转过去
+    // 预热只为"开场就有料"，不该把摩天轮提前转过去（渲染组自转角归零；
+    // 粒子自身的位置/年龄已按真实周期演化）。
     this.groupAngle = 0;
+  }
+
+  /**
+   * 生效的 `looping` = prefab 真值（`cfg.looping`）。
+   *
+   * 动作特效由宿主生命周期管理：动画期间 honor prefab `looping`（跨多个周期
+   * 循环），动作结束 / 取消 / 重置时宿主调用 `stopEmitting()` 停止发射（已有
+   * 粒子继续按原寿命淡出，不瞬移消失）。子发射器由父粒子死亡 / 宿主停止递归
+   * 传递 `subEmitStopped` 停止发射。非动作（背景/常驻）保持原行为。
+   */
+  private effectiveLooping(): boolean {
+    return this.looping;
   }
 
   /* ── 每帧推进 ────────────────────────────────────────────────────────── */
@@ -6440,9 +7216,9 @@ export class ParticleAnimator {
       const rawAge = nextSystemTime - p.birthTime;
       if (this.ringMode === 1) {
         /**
-         * PauseUntilReplaced：寿命到点后钳在末态并保留（等待 FIFO 替换）。
-         * 到达寿命的当帧 `ringPaused` 仍为 false ⇒ §4 再积分最后一次；
-         * 之后每帧在这里/§4 跳过，位置/自转/曲线都停在 age=life。
+         * PauseUntilReplaced：寿命到点后只把 age 钳在 life（等待 FIFO 替换）。
+         * 2026-12-29 Unity 实测：模块仿真继续（位置/自转/速度继续积分），
+         * Color/SizeOverLifetime 以 pr=1 取末值；`ringPaused` 仅作标记。
          */
         p.age = rawAge >= p.life ? p.life : rawAge;
         ps[keep++] = p;
@@ -6494,12 +7270,13 @@ export class ParticleAnimator {
      *   `[delay, delay + cycle)` —— 与 Unity「Looping 关闭 ⇒ 播一个 duration 就停」一致。
      *   缺省 `true` ⇒ `lastCycle = Infinity`，走原逻辑、老 config 零影响。
      */
-    const lastCycle = this.looping ? Infinity : 0;
+    const loopEmit = this.effectiveLooping();
+    const lastCycle = this.subEmitStopped ? -1 : loopEmit ? Infinity : 0;
     const prevCycle = Math.floor(prevEmitTime / cycle);
     const nowCycle = Math.min(Math.floor(emitTime / cycle), lastCycle);
     for (let cy = prevCycle; cy <= nowCycle; cy++) {
-      if (emitTime < 0) {
-        break; // 还在 startDelay 内，一次都不发
+      if (this.subEmitStopped || emitTime < 0) {
+        break; // sub-emitter parent died / 还在 startDelay 内，一次都不发
       }
       const base = cy * cycle;
       const lo = cy === prevCycle ? prevEmitTime - base : 0;
@@ -6554,36 +7331,89 @@ export class ParticleAnimator {
     //        为假把整帧关掉，漏掉 `[prevEmitTime, cycle)` 内仍有效的发射。
     //      本工程 `startDelay = 0` / `looping = true` 的系统走 fullFrame 快速路径，
     //      与旧实现逐位相同。
-    const emitLimit = this.looping ? Infinity : cycle;
+    const emitLimit = this.subEmitStopped ? -1 : loopEmit ? Infinity : cycle;
     const activeLo = Math.max(prevEmitTime, 0);
     const activeHi = Math.min(emitTime, emitLimit);
-    const rate = lifeMul(c.emission.rateOverTime, 0);
-    if (rate > 0 && activeHi > activeLo) {
-      /**
-       * ★ 连续发射同样发生在帧内：`accBefore` 是上一帧留下的"小数发射量"，
-       *   本帧有效窗口内第 k 次跨过整数发射计数发生在
-       *   `tCross = activeStart + (k − accBefore) / rate` 秒处
-       *   （`activeStart` 是本帧有效窗口起点距帧起点的偏置；常规满帧为 0）。
-       *   ⇒ 到帧末剩余 `dt − tCross`，作为新生粒子的初始年龄与出生帧模拟步长。
-       */
-      const fullFrame = prevEmitTime >= 0 && emitTime < emitLimit;
-      const activeDt = fullFrame ? dt : activeHi - activeLo;
-      const activeStart = activeLo - prevEmitTime;
-      const accBefore = this.emitAcc;
-      this.emitAcc += rate * activeDt;
-      let emitted = 0;
-      while (this.emitAcc >= 1) {
-        this.emitAcc -= 1;
-        emitted++;
-        if (!this.ringMode && this.particles.length >= c.maxNumParticles) {
-          this.emitAcc = 0;
-          break;
+    if (this.rateMode === 0) {
+      /** Constant mode keeps the exact legacy accumulator path (bit-identical). */
+      const rate = lifeMul(c.emission.rateOverTime, 0);
+      if (rate > 0 && activeHi > activeLo) {
+        /**
+         * ★ 连续发射同样发生在帧内：`accBefore` 是上一帧留下的"小数发射量"，
+         *   本帧有效窗口内第 k 次跨过整数发射计数发生在
+         *   `tCross = activeStart + (k − accBefore) / rate` 秒处
+         *   （`activeStart` 是本帧有效窗口起点距帧起点的偏置；常规满帧为 0）。
+         *   ⇒ 到帧末剩余 `dt − tCross`，作为新生粒子的初始年龄与出生帧模拟步长。
+         */
+        const fullFrame = prevEmitTime >= 0 && emitTime < emitLimit;
+        const activeDt = fullFrame ? dt : activeHi - activeLo;
+        const activeStart = activeLo - prevEmitTime;
+        const accBefore = this.emitAcc;
+        this.emitAcc += rate * activeDt;
+        let emitted = 0;
+        while (this.emitAcc >= 1) {
+          this.emitAcc -= 1;
+          emitted++;
+          if (!this.ringMode && this.particles.length >= c.maxNumParticles) {
+            this.emitAcc = 0;
+            break;
+          }
+          this.batchCount = 1;
+          this.emittedInBatch = 0;
+          const tCross = activeStart + (emitted - accBefore) / rate;
+          const rem = Math.max(0, Math.min(dt, dt - tCross));
+          this.spawn(rem, prevSystemTime + tCross, subBudget, subDepth);
         }
-        this.batchCount = 1;
-        this.emittedInBatch = 0;
-        const tCross = activeStart + (emitted - accBefore) / rate;
-        const rem = Math.max(0, Math.min(dt, dt - tCross));
-        this.spawn(rem, prevSystemTime + tCross, subBudget, subDepth);
+      }
+    } else if (activeHi > activeLo) {
+      /**
+       * Non-constant `rateOverTime` (2026-12-29): sample the curve / random
+       * constant over the emission-cycle phase, integrating the rate across
+       * the frame's active window (≤1/120 s substeps, split at cycle
+       * boundaries) into the same fractional `emitAcc` accumulator. This
+       * handles looping wrap, non-looping clamp, startDelay and per-frame
+       * fractional carry-over without dt-dependent jumps.
+       */
+      const RATE_SUBSTEP = 1 / 120;
+      const cyc = Math.max(0.01, c.cycleSec);
+      let tA = activeLo;
+      const tEnd = activeHi;
+      let guard = 0;
+      while (tA < tEnd - 1e-12 && guard++ < 10000) {
+        let tNext = Math.min(tEnd, tA + RATE_SUBSTEP);
+        if (loopEmit) {
+          const nextBoundary = (Math.floor(tA / cyc + 1e-12) + 1) * cyc;
+          if (nextBoundary > tA + 1e-12 && nextBoundary < tNext) {
+            tNext = nextBoundary;
+          }
+        }
+        const subDt = tNext - tA;
+        const rate = this.emissionRateAt((tA + tNext) * 0.5);
+        if (rate > 0 && subDt > 0) {
+          const accBefore = this.emitAcc;
+          this.emitAcc += rate * subDt;
+          let emitted = 0;
+          while (this.emitAcc >= 1) {
+            this.emitAcc -= 1;
+            emitted++;
+            if (!this.ringMode && this.particles.length >= c.maxNumParticles) {
+              this.emitAcc = 0;
+              break;
+            }
+            this.batchCount = 1;
+            this.emittedInBatch = 0;
+            const tCrossEmit = tA + (emitted - accBefore) / rate;
+            const tCrossInFrame = tCrossEmit - prevEmitTime;
+            const rem = Math.max(0, Math.min(dt, dt - tCrossInFrame));
+            this.spawn(
+              rem,
+              prevSystemTime + tCrossInFrame,
+              subBudget,
+              subDepth
+            );
+          }
+        }
+        tA = tNext;
       }
     }
 
@@ -6592,7 +7422,7 @@ export class ParticleAnimator {
     // 距离 `dist / unitScale` 后乘曲线速率。粒子沿帧内移动路径插值出生位置与时刻
     // （Unity 2022.3 probe：匀速移动 1 单位、rate=2 时在路径中点/终点各发射一颗）。
     const roMM = c.emission.rateOverDistance;
-    if (roMM && (emDx !== 0 || emDy !== 0)) {
+    if (!this.subEmitStopped && roMM && (emDx !== 0 || emDy !== 0)) {
       const distWorld = Math.hypot(emDx, emDy);
       const activeFrac =
         dt > 1e-12 ? Math.max(0, Math.min(1, (activeHi - activeLo) / dt)) : 0;
@@ -6667,18 +7497,17 @@ export class ParticleAnimator {
      */
     const gravCycle = Math.max(0.01, c.cycleSec);
     const gravElapsed = Math.max(0, this.systemTime - delay) / gravCycle;
-    const gravT = this.looping
+    const gravT = loopEmit
       ? modPos(gravElapsed, 1)
       : Math.min(1, gravElapsed);
     for (let i = 0; i < this.particles.length; i++) {
       const p = this.particles[i];
       /**
-       * P1 PauseUntilReplaced：已到寿命末态的粒子保持画面（不推进位置/自转/曲线），
-       * 直到被新发射的粒子按 FIFO 替换。`p.age` 已在 §0 钳成 `p.life`。
+       * P1 PauseUntilReplaced（2026-12-29 Unity 实测更正）：只暂停粒子的 **age**
+       * （寿命进度钳在 `life`），**不暂停模块仿真** —— RotateOverLifetime /
+       * Velocity / Gravity / Noise 等继续积分，Color/SizeOverLifetime 以
+       * `pr = age/life = 1` 采样末值。`p.ringPaused` 仅作为"已到末态"的标记保留。
        */
-      if (this.ringMode === 1 && p.ringPaused) {
-        continue;
-      }
       const pr = p.age / p.life;
       /**
        * 本帧该粒子的模拟步长：出生帧 = 发射后剩余时间，之后 = 全局 `dt`
@@ -6756,6 +7585,67 @@ export class ParticleAnimator {
       if (c.noise && c.noise.enabled) {
         const freq = c.noise.frequency;
         const q = freq / (s * u);
+        /**
+         * Non-constant Noise.strength / positionAmount curves (2026-12-29):
+         * sample per particle over normalized lifetime (`pr`), with per-particle
+         * fixed random mix for TwoCurves/TwoConstants via mixFor (existing
+         * mechanism, no extra RNG draw). Absent ⇒ legacy constants verbatim.
+         */
+        let nzEffX = this.nzEffX;
+        let nzEffY = this.nzEffY;
+        let nzEffZ = this.nzEffZ;
+        if (
+          this.nzStrengthCurve ||
+          this.nzStrengthYCurve ||
+          this.nzStrengthZCurve
+        ) {
+          const kDamp = c.noise.damping ? freq : 1;
+          const rawX = Number.isFinite(c.noise.strength as number)
+            ? (c.noise.strength as number)
+            : 0;
+          const rawY = Number.isFinite(c.noise.strengthY as number)
+            ? (c.noise.strengthY as number)
+            : rawX;
+          const rawZ = Number.isFinite(c.noise.strengthZ as number)
+            ? (c.noise.strengthZ as number)
+            : rawX;
+          const sX = this.nzStrengthCurve
+            ? lifeMulMix(
+                this.nzStrengthCurve,
+                pr,
+                mixFor(p.vmix, MIX_NOISE_STRENGTH)
+              )
+            : rawX;
+          nzEffX = (Number.isFinite(sX) ? sX : 0) * kDamp;
+          if (this.nzSep) {
+            const sY = this.nzStrengthYCurve
+              ? lifeMulMix(
+                  this.nzStrengthYCurve,
+                  pr,
+                  mixFor(p.vmix, MIX_NOISE_STRENGTH_Y)
+                )
+              : rawY;
+            const sZ = this.nzStrengthZCurve
+              ? lifeMulMix(
+                  this.nzStrengthZCurve,
+                  pr,
+                  mixFor(p.vmix, MIX_NOISE_STRENGTH_Z)
+                )
+              : rawZ;
+            nzEffY = (Number.isFinite(sY) ? sY : 0) * kDamp;
+            nzEffZ = (Number.isFinite(sZ) ? sZ : 0) * kDamp;
+          } else {
+            nzEffY = nzEffX;
+            nzEffZ = nzEffX;
+          }
+        }
+        const posAmt = this.nzPosCurve
+          ? lifeMulMix(
+              this.nzPosCurve,
+              pr,
+              mixFor(p.vmix, MIX_NOISE_POSITION)
+            )
+          : c.noise.positionAmount;
         /**
          * 采样坐标（**频率缩放前**的粒子本地空间）。`nzScrollOn === false` ⇒ 走下面那支
          * **原式**（`p.x × q`），连浮点结合顺序都不动 ⇒ 逐位等于 P4 之前。
@@ -6858,10 +7748,10 @@ export class ParticleAnimator {
            * 本地噪声向量 → 世界向量：`separateAxes` 的强度按本地轴逐轴乘；
            * 非分轴时三轴共用 `nzEffX`（与旧 2D 路径相同强度口径）。
            */
-          const k = c.noise.positionAmount * c.noise.gain * s * u * pdt;
-          const lfx = nv.x * this.nzEffX;
-          const lfy = nv.y * (this.nzSep ? this.nzEffY : this.nzEffX);
-          const lfz = nv.z * (this.nzSep ? this.nzEffZ : this.nzEffX);
+          const k = posAmt * c.noise.gain * s * u * pdt;
+          const lfx = nv.x * nzEffX;
+          const lfy = nv.y * (this.nzSep ? nzEffY : nzEffX);
+          const lfz = nv.z * (this.nzSep ? nzEffZ : nzEffX);
           const w = quatRotate3(
             this.nqx,
             this.nqy,
@@ -6877,13 +7767,12 @@ export class ParticleAnimator {
           p.vz += w[2] * k;
         } else if (this.nzSep) {
           /** `separateAxes`：官方 *"Control the strength … independently on each axis."* */
-          const k = c.noise.positionAmount * c.noise.gain * s * u * pdt;
-          p.vx += nv.x * this.nzEffX * k;
-          p.vy += nv.y * this.nzEffY * k;
+          const k = posAmt * c.noise.gain * s * u * pdt;
+          p.vx += nv.x * nzEffX * k;
+          p.vy += nv.y * nzEffY * k;
         } else {
           /** 缺省支：**与 P4 之前一字不差**（`nzEffX` 此时恰等于原来的 `eff`） */
-          const acc =
-            this.nzEffX * c.noise.positionAmount * c.noise.gain * s * u * pdt;
+          const acc = nzEffX * posAmt * c.noise.gain * s * u * pdt;
           p.vx += nv.x * acc;
           p.vy += nv.y * acc;
         }
@@ -6902,9 +7791,9 @@ export class ParticleAnimator {
           );
           const rotEff = this.hasNq
             ? this.nzSep
-              ? this.nzEffZ
-              : this.nzEffX
-            : this.nzEffX;
+              ? nzEffZ
+              : nzEffX
+            : nzEffX;
           p.rot -= nv.z * rotEff * rAmt * DEG2RAD * pdt;
         }
         /**
@@ -7036,16 +7925,22 @@ export class ParticleAnimator {
         ty *= speedMul;
         tz *= speedMul;
       }
+      let clampLim = p.clampLimit;
       if (
-        c.clamp.enabled &&
-        Number.isFinite(p.clampLimit) &&
-        p.clampLimit >= 0
+        this.clampMag &&
+        (this.clampMag.mode === 1 || this.clampMag.mode === 2)
       ) {
+        const cv = lifeMul(this.clampMag, pr, p.clampMix);
+        if (Number.isFinite(cv) && cv >= 0) {
+          clampLim = cv * s * u;
+        }
+      }
+      if (c.clamp.enabled && Number.isFinite(clampLim) && clampLim >= 0) {
         const sp = Math.sqrt(tx * tx + ty * ty + tz * tz);
-        if (sp > p.clampLimit && sp > 1e-6) {
+        if (sp > clampLim && sp > 1e-6) {
           const damp = Math.min(1, Math.max(0, c.clamp.dampen));
           const keep = Math.pow(1 - damp, 30 * pdt);
-          const newSp = p.clampLimit + (sp - p.clampLimit) * keep;
+          const newSp = clampLim + (sp - clampLim) * keep;
           const f = newSp / sp;
           tx *= f;
           ty *= f;
@@ -7283,7 +8178,11 @@ export class ParticleAnimator {
         const stepDy = p.y - p.trailStepY;
         const stepLen = Math.hypot(stepDx, stepDy);
         if (stepLen > 0) {
-          p.trailDist += stepLen;
+          // Static/Tile UV distance is recorded in Unity world units (37.5 px).
+          p.trailDist +=
+            stepLen /
+            ((Number.isFinite(u) && u > 0 ? u : 1) *
+              DESIGN_PX_PER_UNITY_WORLD_UNIT);
           p.trailStepX = p.x;
           p.trailStepY = p.y;
         }
@@ -7326,8 +8225,8 @@ export class ParticleAnimator {
         }
       }
       /**
-       * P1 PauseUntilReplaced：本帧刚到达寿命末态的粒子做完这次（末段）积分后，
-       * 下一帧起由 `ringPaused` 跳过全部模块。
+       * P1 PauseUntilReplaced：到达寿命末态只打标记（age 已在 §0 钳在 life）；
+       * 模块仿真继续，`ringPaused` 不再用于跳过模块。
        */
       if (this.ringMode === 1 && p.age >= p.life) {
         p.ringPaused = true;
@@ -7343,12 +8242,12 @@ export class ParticleAnimator {
    *     反向平移，否则随发射器移动（与 Unity 的 Simulation Space / Trail worldSpace
    *     口径一致）。
    */
-  private applyEmitterMotion(dx: number, dy: number): void {
+  private applyEmitterMotion(dx: number, dy: number, forceWorld = false): void {
     if (!dx && !dy) {
       return;
     }
     this.geometryDirty = true;
-    if (this.simWorld) {
+    if (this.simWorld || forceWorld) {
       const ps = this.particles;
       for (let i = 0; i < ps.length; i++) {
         const p = ps[i];
@@ -7360,7 +8259,10 @@ export class ParticleAnimator {
         p.trailStepY -= dy;
       }
     }
-    if (this.trailOn && (this.simWorld || this.trailWorldSpace)) {
+    if (
+      this.trailOn &&
+      (this.simWorld || this.trailWorldSpace || forceWorld)
+    ) {
       const shiftTrail = (
         tr: Array<{ x: number; y: number; t: number; u?: number }>,
         count: number,
@@ -7534,33 +8436,50 @@ export class ParticleAnimator {
    * `widthOverTrail` 沿归一化弧长的宽度系数（Unity TrailGeomProbe：t=0 头 → t=1 尾）。
    * 仅 mode=1 曲线随位置变化；其余模式每条轨迹为常量（spawnValue 已在出生时采样）。
    */
-  private trailWidthFactor(s: number): number {
+  private trailWidthFactor(s: number, mix = 0): number {
     const w = this.cfg.trail?.width;
-    if (!w || w.mode !== 1 || !w.keysA || !w.keysA.length) {
+    if (!w) {
       return 1;
     }
-    const c0 = curveAt(
-      w.keysA,
-      0,
-      w.pre,
-      w.post,
-      w.headSlope,
-      w.tailSlope,
-      w.tangentsA
-    );
-    if (!Number.isFinite(c0) || Math.abs(c0) < 1e-9) {
-      return 1;
+    if (w.mode === 1 && w.keysA && w.keysA.length) {
+      const c0 = curveAt(
+        w.keysA,
+        0,
+        w.pre,
+        w.post,
+        w.headSlope,
+        w.tailSlope,
+        w.tangentsA
+      );
+      if (!Number.isFinite(c0) || Math.abs(c0) < 1e-9) {
+        return 1;
+      }
+      const cs = curveAt(
+        w.keysA,
+        s,
+        w.pre,
+        w.post,
+        w.headSlope,
+        w.tailSlope,
+        w.tangentsA
+      );
+      return Number.isFinite(cs) ? cs / c0 : 1;
     }
-    const cs = curveAt(
-      w.keysA,
-      s,
-      w.pre,
-      w.post,
-      w.headSlope,
-      w.tailSlope,
-      w.tangentsA
-    );
-    return Number.isFinite(cs) ? cs / c0 : 1;
+    if (
+      w.mode === 2 &&
+      ((w.keysA && w.keysA.length) || (w.keysB && w.keysB.length))
+    ) {
+      // TwoCurves widthOverTrail: same per-particle mix chosen at spawn;
+      // normalize by the curve value at the head (s=0) because p.thw already
+      // contains width(0).
+      const c0 = lifeMul(w, 0, mix);
+      if (!Number.isFinite(c0) || Math.abs(c0) < 1e-9) {
+        return 1;
+      }
+      const cs = lifeMul(w, s, mix);
+      return Number.isFinite(cs) ? cs / c0 : 1;
+    }
+    return 1;
   }
 
   /**
@@ -7599,7 +8518,9 @@ export class ParticleAnimator {
     headU = 0,
     cmix = 0,
     tdLife = this.trailLife,
-    uniformLife = true
+    uniformLife = true,
+    shaderTime?: number,
+    widthMix = 0
   ): number {
     const cap = this.trailMaxPts;
     const m = count;
@@ -7651,7 +8572,17 @@ export class ParticleAnimator {
     prevCr = cr * c0T[0] * c0L[0];
     prevCg = cg * c0T[1] * c0L[1];
     prevCb = cb * c0T[2] * c0L[2];
-    /** Tile 模式沿丝带累计的已走距离（世界单位，头部 = 0） */
+    /**
+     * Tile / Static 的 UV 距离必须用 **Unity 世界单位**（1 unit = 37.5 设计 px），
+     * 而引擎顶点坐标是 world units = design_px × unitScale
+     * ⇒ unityDist = engineWorldDist / (unitScale × 37.5)。
+     */
+    const trailDistScale =
+      1 /
+      ((Number.isFinite(this.unitScale) && this.unitScale > 0
+        ? this.unitScale
+        : 1) * DESIGN_PX_PER_UNITY_WORLD_UNIT);
+    /** Tile 模式沿丝带累计的已走距离（Unity 世界单位，头部 = 0） */
     let dist = 0;
     // Trail 独立材质：先保留原始 UV（0..1 / 距离 / 段号），统一在 buildGeometry
     // 的 trail 顶点收尾处施加 trail 材质的 ST 与 `_UV_t` 漂移（与主材质槽互不干扰）。
@@ -7659,6 +8590,40 @@ export class ParticleAnimator {
     const uvOffX = this.trailSep ? 0 : this.texOffX;
     /** Static 模式头端 UV（负累计行程 × 材质 ST） */
     let prevU = headU * uvScaleX + uvOffX;
+    let prevRawU = headU;
+    /**
+     * Non-split trail (`trailSep === false`, ribbon rendered by the main
+     * material) shares the main material's `aMask02Uv` / `aDissolveUv`. The
+     * raw base UV differs from `uvs` when the main material ST is applied in
+     * `uA/uB`, so track rawU separately and write the main material's
+     * mask02/dissolve mapping here (never reuse the texture UV attribute).
+     * When `trailSep` is true the buildGeometry trail finalizer overwrites
+     * these attributes with the trail material's own mask02/dissolve mapping.
+     */
+    const auxM02 =
+      !this.trailSep && this.uvMask02Attr
+        ? (this.uvMask02Attr.array as Float32Array)
+        : null;
+    const auxDissolve =
+      !this.trailSep && this.dissolveAttr
+        ? (this.dissolveAttr.array as Float32Array)
+        : null;
+    const auxTime =
+      shaderTime !== undefined ? shaderTime : particleScene.globalTime;
+    const m02DriftU = this.mask02DriftX * auxTime;
+    const m02DriftV = this.mask02DriftY * auxTime;
+    const m02U = (rawU: number): number =>
+      auxM02
+        ? (rawU + m02DriftU) * this.mask02ScaleX + this.mask02OffX
+        : 0;
+    const m02V = (rawV: number): number =>
+      auxM02
+        ? (rawV + m02DriftV) * this.mask02ScaleY + this.mask02OffY
+        : 0;
+    const dsU = (rawU: number): number =>
+      auxDissolve ? rawU * this.dissolveScaleX + this.dissolveOffX : 0;
+    const dsV = (rawV: number): number =>
+      auxDissolve ? rawV * this.dissolveScaleY + this.dissolveOffY : 0;
     /**
      * 预扫描总弧长（零长度段跳过规则必须与主循环完全一致）。Stretch UV 与
      * `colorOverTrail` / `widthOverTrail` 都以 `cumLen / totalLen` 为位置参数。
@@ -7709,35 +8674,50 @@ export class ParticleAnimator {
       const curCb = cb * cT[2] * cL[2];
       let uA: number;
       let uB: number;
+      let rawUA: number;
+      let rawUB: number;
       if (mode === 1) {
-        /** Tile（Unity 枚举 1）：u 按距离平铺，材质 Tiling/Offset 控制重复率 */
+        /** Tile（Unity 枚举 1）：u 按 Unity 世界距离平铺，材质 Tiling/Offset 控制重复率 */
+        rawUA = dist;
         uA = dist * uvScaleX + uvOffX;
-        dist += L;
+        dist += L * trailDistScale;
+        rawUB = dist;
         uB = dist * uvScaleX + uvOffX;
       } else if (mode === 2) {
         /** DistributePerSegment（Unity 枚举 2）：整条铺一次，顶点视为等距 */
-        uA = (k / m) * uvScaleX + uvOffX;
-        uB = ((k + 1) / m) * uvScaleX + uvOffX;
+        rawUA = k / m;
+        rawUB = (k + 1) / m;
+        uA = rawUA * uvScaleX + uvOffX;
+        uB = rawUB * uvScaleX + uvOffX;
       } else if (mode === 3) {
         /** RepeatPerSegment（Unity 枚举 3）：每段 u 递增 1（再乘材质 ST） */
-        uA = k * uvScaleX + uvOffX;
-        uB = (k + 1) * uvScaleX + uvOffX;
+        rawUA = k;
+        rawUB = k + 1;
+        uA = rawUA * uvScaleX + uvOffX;
+        uB = rawUB * uvScaleX + uvOffX;
       } else if (mode === 4) {
         /** Static（Unity 枚举 4）：点 UV 记录时冻结（负累计行程） */
+        rawUA = prevRawU;
         uA = prevU;
-        const qU = (q.u ?? 0) * uvScaleX + uvOffX;
+        rawUB = q.u ?? 0;
+        const qU = rawUB * uvScaleX + uvOffX;
         uB = qU;
         prevU = qU;
+        prevRawU = rawUB;
       } else if (this.trailStretch) {
         /** Stretch（Unity 枚举 0）：u = 归一化弧长（0=头，1=尾） */
+        rawUA = sA;
+        rawUB = sB;
         uA = sA;
         uB = sB;
       } else {
+        rawUA = 0;
+        rawUB = 1;
         uA = 0;
         uB = 1;
       }
-      const hwA = hw * this.trailWidthFactor(sA);
-      const hwB = hw * this.trailWidthFactor(sB);
+      const hwA = hw * this.trailWidthFactor(sA, widthMix);
+      const hwB = hw * this.trailWidthFactor(sB, widthMix);
       const nxA = -dy * hwA;
       const nyA = dx * hwA;
       const nxB = -dy * hwB;
@@ -7767,7 +8747,13 @@ export class ParticleAnimator {
         prevCb,
         ca,
         rds,
-        rdw
+        rdw,
+        auxM02,
+        m02U(rawUA),
+        m02V(0),
+        auxDissolve,
+        dsU(rawUA),
+        dsV(0)
       );
       writeTrailVert(
         pos,
@@ -7786,7 +8772,13 @@ export class ParticleAnimator {
         prevCb,
         ca,
         rds,
-        rdw
+        rdw,
+        auxM02,
+        m02U(rawUA),
+        m02V(1),
+        auxDissolve,
+        dsU(rawUA),
+        dsV(1)
       );
       writeTrailVert(
         pos,
@@ -7805,7 +8797,13 @@ export class ParticleAnimator {
         curCb,
         ca,
         rds,
-        rdw
+        rdw,
+        auxM02,
+        m02U(rawUB),
+        m02V(1),
+        auxDissolve,
+        dsU(rawUB),
+        dsV(1)
       );
       writeTrailVert(
         pos,
@@ -7824,7 +8822,13 @@ export class ParticleAnimator {
         prevCb,
         ca,
         rds,
-        rdw
+        rdw,
+        auxM02,
+        m02U(rawUA),
+        m02V(0),
+        auxDissolve,
+        dsU(rawUA),
+        dsV(0)
       );
       writeTrailVert(
         pos,
@@ -7843,7 +8847,13 @@ export class ParticleAnimator {
         curCb,
         ca,
         rds,
-        rdw
+        rdw,
+        auxM02,
+        m02U(rawUB),
+        m02V(1),
+        auxDissolve,
+        dsU(rawUB),
+        dsV(1)
       );
       writeTrailVert(
         pos,
@@ -7862,7 +8872,13 @@ export class ParticleAnimator {
         curCb,
         ca,
         rds,
-        rdw
+        rdw,
+        auxM02,
+        m02U(rawUB),
+        m02V(0),
+        auxDissolve,
+        dsU(rawUB),
+        dsV(0)
       );
       prevX = q.x;
       prevY = q.y;
@@ -7921,8 +8937,10 @@ export class ParticleAnimator {
       this.geometryDirty = false;
       return;
     }
+    /** Unity `_Time.y`: one global material clock shared by every system. */
+    const shaderTime = particleScene.globalTime;
     if (this.uTimeUniform) {
-      this.uTimeUniform.value = this.systemTime;
+      this.uTimeUniform.value = shaderTime;
     }
     const c = this.cfg;
     /**
@@ -7941,7 +8959,7 @@ export class ParticleAnimator {
     /**
      * `min/maxParticleSize` 换算所需的**视口高的世界尺寸**。
      * 每帧算一次（相机 `fov` / 窗口比例会随 resize 变化），且**只在真的要钳制时**
-     * 才算 —— 缺省（不声明 `maxParticleSize`）零开销。
+     * 才算 —— 缺省（min/max 都不声明）零开销。
      *
      * ★ 正交（2026-12-27，TODO §1.8 #5）：正交相机没有 `fov`，z 也不改变屏幕尺寸 ⇒
      *   视口世界高度取 `particleScene.visibleRectAtZ(meshZ)` 的 `top − bottom`
@@ -7950,7 +8968,7 @@ export class ParticleAnimator {
      *   再无则退回旧透视公式（不读不存在的 `.fov`）。
      * ★ 透视：保持改动前公式逐位不变（`2·|cam.z − mesh.z|·tan(fov/2)`）。
      */
-    if (this.rMaxSize > 0) {
+    if (this.rMaxSize > 0 || this.rMinSize > 0) {
       const meshZ = this.mesh.position.z;
       const cam = particleScene.camera;
       let viewportH = 0;
@@ -8000,11 +9018,22 @@ export class ParticleAnimator {
     const scs = this.startColAttr.array as Float32Array;
     /** raodong 额外顶点流 `(baseU, baseV, customData.x, 0)`；非 raodong 为 null */
     const rds = this.rdAttr ? (this.rdAttr.array as Float32Array) : null;
+    /** dissolve `_Rongjie_tietu` UV（`baseUv * _Rongjie_tietu_ST`）；非 dissolve 为 null */
+    const da = this.dissolveAttr
+      ? (this.dissolveAttr.array as Float32Array)
+      : null;
 
     const tilesX = c.uv.enabled ? Math.max(1, c.uv.tilesX) : 1;
     const tilesY = c.uv.enabled ? Math.max(1, c.uv.tilesY) : 1;
     const total = tilesX * tilesY;
-    const cycles = c.uv.enabled ? Math.max(1, c.uv.cycles) : 1;
+    const cyclesRaw = Number(c.uv.cycles);
+    // Unity allows fractional cycle counts (e.g. Benten_S3 shui (3): 1e-4,
+    // which keeps the sequence on its first frame). Preserve any finite
+    // non-negative value; missing/invalid configs keep the legacy 1.
+    const cycles =
+      c.uv.enabled && Number.isFinite(cyclesRaw) && cyclesRaw >= 0
+        ? cyclesRaw
+        : 1;
     const fw = 1 / tilesX;
     const fh = 1 / tilesY;
 
@@ -8015,11 +9044,11 @@ export class ParticleAnimator {
      */
     const driftX = Number.isFinite(c.uv.driftX) ? c.uv.driftX : 0;
     const driftY = Number.isFinite(c.uv.driftY) ? c.uv.driftY : 0;
-    const driftU = driftX * this.systemTime;
-    const driftV = driftY * this.systemTime;
+    const driftU = driftX * shaderTime;
+    const driftV = driftY * shaderTime;
     // `_mask02` 自身的时间漂移（`_Mask_U/_Mask_V × _Time.y`），与 `_Texture` 的 `_UV_t` 独立
-    const m02DriftU = this.mask02DriftX * this.systemTime;
-    const m02DriftV = this.mask02DriftY * this.systemTime;
+    const m02DriftU = this.mask02DriftX * shaderTime;
+    const m02DriftV = this.mask02DriftY * shaderTime;
 
     /**
      * `CustomDataModule` → `in_TEXCOORD1` 的 UV 平移量（"扫光扫过去"的真身）。
@@ -8191,7 +9220,9 @@ export class ParticleAnimator {
        * CustomDataModule 关闭时 Unity 不产出该流 ⇒ 0；开启时取 `vector0_0` 曲线。
        */
       const rdWeight =
-        this.raodongOn && this.cdEnabled && this.cdCurveX
+        (this.raodongOn || this.trailRaodongOn) &&
+        this.cdEnabled &&
+        this.cdCurveX
           ? lifeMul(this.cdCurveX, pr)
           : 0;
       // ★ sizeModule 用主系数 MIX_SIZE（= p.vmix 本身；快照/既有回归口径不变）
@@ -8248,7 +9279,18 @@ export class ParticleAnimator {
           pr,
           mixFor(p.vmix, MIX_NOISE_SIZE)
         );
-        const mul = 1 + p.nzS * this.nzEffX * sa * c.noise!.gain;
+        let nzStrengthEff = this.nzEffX;
+        if (this.nzStrengthCurve) {
+          const sv = lifeMulMix(
+            this.nzStrengthCurve,
+            pr,
+            mixFor(p.vmix, MIX_NOISE_STRENGTH)
+          );
+          nzStrengthEff =
+            (Number.isFinite(sv) ? sv : 0) *
+            (c.noise!.damping ? c.noise!.frequency : 1);
+        }
+        const mul = 1 + p.nzS * nzStrengthEff * sa * c.noise!.gain;
         const kk = mul > 0 ? mul : 0;
         sm *= kk;
         smY *= kk;
@@ -8426,7 +9468,9 @@ export class ParticleAnimator {
           -p.trailDist,
           mixFor(p.vmix, MIX_TRAIL_COLOR),
           p.trailLifeEff,
-          true
+          true,
+          shaderTime,
+          p.trailWidthMix
         );
         if (trailSep) trailCount = trailEnd - trailRegionBase;
         else n = trailEnd;
@@ -8439,9 +9483,9 @@ export class ParticleAnimator {
       }
 
       /**
-       * UV：Unity 的公式是 `frame = startFrame + frameOverTime(t) × cycles × 帧数`，
-       * 再对帧数**取模回绕** —— 不能像 08 那样 clamp 到最后一帧：那会让序列在前
-       * 1/cycles 的寿命里播完、之后冻住不动。
+       * UV：Unity 的公式是 `frame = startFrame×帧数 + frameOverTime(t) × cycles × 帧数`
+       *（`startFrame` 是 0..1 归一化相位），再对帧数**取模回绕** —— 不能像 08 那样
+       * clamp 到最后一帧：那会让序列在前 1/cycles 的寿命里播完、之后冻住不动。
        *
        * ★ `frameOverTime` 是否随寿命变，**由它的 mode 决定**（见 config.type.ts 同名注释）：
        *   · 单曲线 ⇒ 由 `lifeMul()` 求值（**含端点模式**，见 `curveAt`）；`niao` 由此在寿命内播 5 遍 8 帧；
@@ -8456,7 +9500,7 @@ export class ParticleAnimator {
        *   · `timeMode = 0 Lifetime`（缺省）⇒ 上式（按归一化寿命取 `frameOverTime` 曲线）；
        *   · `timeMode = 1 Speed` ⇒ **按当前速度静态选帧**（官方 ScriptReference 逐字注释见
        *     `config.type.ts` 的 `speedRange`）；`frameOverTime` / `cycles` 官方 UI 会隐藏 ⇒ 不消费；
-       *   · `timeMode = 2 FPS` ⇒ `startFrame + ⌊粒子年龄 × fps⌋`（与寿命/速度无关）。
+       *   · `timeMode = 2 FPS` ⇒ `⌊startFrame×帧数 + 粒子年龄 × fps⌋`（与寿命/速度无关）。
        *   · `animationType = 1 Single Row` ⇒ 帧数 = `tilesX`（一行），行号取 `p.uvRow`。
        */
       let u0 = 0;
@@ -8471,21 +9515,24 @@ export class ParticleAnimator {
          */
         const nF = this.uvSingleRow ? tilesX : total;
         /**
-         * `startFrame`（**帧号**，不是归一化值）：
+         * `startFrame`（**0..1 归一化相位**，Unity `TextureSheetAnimationModule.startFrame`
+         * 官方范围 "in the range 0 to 1"；2026-12-29 修正——旧实现误当帧号直接相加）。
          * 复用 `lifeMulMix` ⇒ 曲线随寿命、随机两常量按 `p.vmix` 逐粒子抽
-         * （**不额外消耗 rng**）。缺省 `null` ⇒ 0 ⇒ `0 + x` 与旧式**逐位相同**。
+         * （**不额外消耗 rng**）。缺省 `null` ⇒ 0 ⇒ 0*nF = 0 与旧式逐位相同。
+         * 相位换算成帧偏移 = `phase × 帧数`（nF = 整表或 SingleRow）。
          */
         const sf = this.uvStart
           ? lifeMulMix(this.uvStart, pr, mixFor(p.vmix, MIX_UV_START))
           : 0;
+        const sfFrames = sf * nF;
         let fi: number;
         if (this.uvTimeMode === 2) {
-          /** FPS：`⌊年龄 × fps⌋` 帧，加起始帧后对帧数回绕（与寿命、速度都无关） */
-          fi = modPos(Math.floor(sf + p.age * this.uvFps), nF);
+          /** FPS：`⌊startFrame×帧数 + 年龄 × fps⌋` 帧，对帧数回绕（与寿命、速度都无关） */
+          fi = modPos(Math.floor(sfFrames + p.age * this.uvFps), nF);
         } else if (this.uvTimeMode === 1) {
           /** Speed：静态选帧 —— 慢于下界取首帧、快于上界取末帧、其间按比例取（逐字见 config） */
           const rate = speedRate(p.spd, this.uvSpdR0, this.uvSpdR1);
-          const f = Math.round(sf + rate * (nF - 1));
+          const f = Math.round(sfFrames + rate * (nF - 1));
           fi = f < 0 ? 0 : f > nF - 1 ? nF - 1 : f;
         } else {
           const foMM = c.uv.frameOverTime;
@@ -8505,7 +9552,7 @@ export class ParticleAnimator {
             : p.uvFrameOver;
           // Epsilon guards exact tile boundaries represented as float32 values
           // (e.g. 0.7 & 0.9 in a 10-tile sheet): floor(0.7*10) can become 6.
-          fi = ((Math.floor(sf + over * cycles * nF + 1e-4) % nF) + nF) % nF;
+          fi = ((Math.floor(sfFrames + over * cycles * nF + 1e-4) % nF) + nF) % nF;
         }
         // 写回真值：快照读的就是这里算出来的帧号，验收脚本无需重抄公式
         p.uvFrame = fi;
@@ -8583,7 +9630,14 @@ export class ParticleAnimator {
           vy0 = p.vy + p.gvy;
         }
         if (Math.hypot(vx0, vy0) > 1e-6) {
-          ang = Math.atan2(vy0, vx0);
+          /**
+           * Legacy 2D Velocity（`startRotation3D=false` 或无 3D 旋转字段的旧配置）：
+           * 屏幕平面内按速度角 + Z roll 旋转，保留既有资产视觉。已知与 Unity
+           * P1Probe 的 `startRotation3D=true, rot(0,0,30), align=Velocity` 完整
+           * 3D 投影（edge-on）不同；当前所有真实 Velocity 配置均无纯 Z 3D 旋转，
+           * `startRotation3D=true` 的纯 Z Velocity 已在上面走完整 3D 路径。
+           */
+          ang = Math.atan2(vy0, vx0) + p.rot;
         }
       }
       /**
@@ -8651,15 +9705,21 @@ export class ParticleAnimator {
       /**
        * `min/maxParticleSize`：官方逐字 *"expressed as a fraction of **viewport size**"*
        * 且 *"only applied when the Rendering Mode is set to Billboard"*
-       * ⇒ 仅 `rMode === 0` 生效、等比缩放。缺省（不声明）⇒ 关闭，现有产物不受影响。
+       * ⇒ 仅 `rMode === 0` 生效、等比缩放。单边声明（仅 min 或仅 max）也生效；
+       * 两者都不声明 ⇒ 关闭，现有产物不受影响。
        */
-      if (this.rMode === 0 && this.rMaxSize > 0 && this.rViewportH > 0) {
+      if (
+        this.rMode === 0 &&
+        (this.rMaxSize > 0 || this.rMinSize > 0) &&
+        this.rViewportH > 0
+      ) {
         const ratio = (hhE * 2) / this.rViewportH;
         if (ratio > 1e-9) {
-          const clamped = Math.min(
-            this.rMaxSize,
-            Math.max(this.rMinSize, ratio)
-          );
+          // Either bound may be declared on its own: missing max = no upper
+          // clamp (Unity default m_MaxParticleSize=10 is treated as off by
+          // the decoder), missing min = 0.
+          const hi = this.rMaxSize > 0 ? this.rMaxSize : Infinity;
+          const clamped = Math.min(hi, Math.max(this.rMinSize, ratio));
           const k = clamped / ratio;
           if (k !== 1) {
             hwE *= k;
@@ -8730,8 +9790,129 @@ export class ParticleAnimator {
       /** 逐轴镜像：用出生抽签的 `p.vmix` 判定（**不**额外消耗 rng ⇒ 既有抽签序列零回归） */
       const flipU = this.rFlipX > 0 && mixFor(p.vmix, MIX_FLIP_X) < this.rFlipX;
       const flipV = this.rFlipY > 0 && mixFor(p.vmix, MIX_FLIP_Y) < this.rFlipY;
+      /**
+       * ── Unity startRotation3D matrices (Unity 2022.3 P1Probe BakeMesh) ──
+       *  · Billboard View/World/Facing : Ry(ry)·Rx(rx)·Rz(p.rot)  (= Rz(−rawZ))
+       *  · Billboard Velocity          : Q_cyc(v)·Ry(−ry)·Rx(−rx)·Rz(p.rot)
+       *  · Mesh (any alignment)        : (Q_ext)·Ry(ry)·Rx(rx)·Rz(−p.rot)
+       *    where Q_ext = Q_std(v) for Velocity, node quaternion for Local+nodeQuat,
+       *    identity otherwise (mesh Rz sign is opposite to Billboard, verified).
+       * Legacy 2D (no tiltOn / old 2D mesh without positionsZ) keeps the old path.
+       */
       const meshUse =
         this.rMode === 4 && !!(this.rMeshPos && this.rMeshUv && this.rMeshIdx);
+      const mesh3D = meshUse && !!this.rMeshZ;
+      let quadM3: number[] | null = null;
+      /**
+       * startRotation3D=true 的纯 Z（X/Y=0）在 Unity P1Probe 的 Velocity 对齐下
+       * 仍是完整 3D 投影（Q_cyc·Rz → 侧向 edge-on），而不是 2D 屏幕内旋转；旧
+       * `tiltOn` 仅在 X/Y 非零时为 true ⇒ 这里对 `startRot3D && rAlignVel` 也走
+       * 完整矩阵。`startRotation3D=false` 的旧 2D 配置仍走下面的 legacy 路径。
+       */
+      const use3DQuad = p.tiltOn || (this.startRot3D && this.rAlignVel);
+      if (this.rMode === 0 && use3DQuad && !p.tiltFromAlign) {
+        const zRz = this.rRoll ? p.rot : 0;
+        let M: number[];
+        if (this.rAlignVel) {
+          let vx0 = p.rvx;
+          let vy0 = p.rvy;
+          let vz0 = p.rvz;
+          if (Math.hypot(vx0, vy0, vz0) <= 1e-6) {
+            vx0 = p.vx;
+            vy0 = p.vy + p.gvy;
+            vz0 = p.vz;
+          }
+          if (Math.hypot(vx0, vy0, vz0) > 1e-6) {
+            const Q = velocityBasis(vx0, vy0, vz0, 'cyc');
+            const R = mat3Euler(p.eulerX, p.eulerY, zRz, -1, -1, 1);
+            M = mat3Mul(Q, R);
+          } else {
+            const R = mat3Euler(p.eulerX, p.eulerY, zRz);
+            if (this.rAlignLocal && this.hasNq) {
+              const Qn = [
+                this.nbxX,
+                this.nbyX,
+                this.nbzX,
+                this.nbxY,
+                this.nbyY,
+                this.nbzY,
+                this.nbxZ,
+                this.nbyZ,
+                this.nbzZ,
+              ];
+              M = mat3Mul(Qn, R);
+            } else {
+              M = R;
+            }
+          }
+        } else {
+          const R = mat3Euler(p.eulerX, p.eulerY, zRz);
+          if (this.rAlignLocal && this.hasNq) {
+            const Qn = [
+              this.nbxX,
+              this.nbyX,
+              this.nbzX,
+              this.nbxY,
+              this.nbyY,
+              this.nbzY,
+              this.nbxZ,
+              this.nbyZ,
+              this.nbzZ,
+            ];
+            M = mat3Mul(Qn, R);
+          } else {
+            M = R;
+          }
+        }
+        quadM3 = M;
+      }
+      let meshM3: number[] | null = null;
+      let meshM3Rows: number[] | null = null;
+      if (mesh3D) {
+        // Mesh 3D uses the opposite Z sign to Billboard (Unity P1Probe): +rawZ.
+        const zRzM = this.rRoll ? -p.rot : 0;
+        const R = mat3Euler(p.eulerX, p.eulerY, zRzM);
+        // Unity P1Probe Mesh View q=Q vs q=I: mesh orientation is camera/View
+        // aligned and does NOT multiply nodeQuat; nodeQuat only rotates the
+        // Local-simulation particle origin (q*(2,0,0) -> v0), so v1-v0 is
+        // identical for q=I and q=Q. Local alignment left-multiplies Qnode
+        // and Velocity left-multiplies Q_std(v) (both probe-verified).
+        if (this.rAlignVel) {
+          let vx0 = p.rvx;
+          let vy0 = p.rvy;
+          let vz0 = p.rvz;
+          if (Math.hypot(vx0, vy0, vz0) <= 1e-6) {
+            vx0 = p.vx;
+            vy0 = p.vy + p.gvy;
+            vz0 = p.vz;
+          }
+          const Q = velocityBasis(vx0, vy0, vz0, 'std');
+          meshM3 = mat3Mul(Q, R);
+        } else if (this.rAlignLocal && this.hasNq) {
+          const Qn = [
+            this.nbxX,
+            this.nbyX,
+            this.nbzX,
+            this.nbxY,
+            this.nbyY,
+            this.nbzY,
+            this.nbxZ,
+            this.nbyZ,
+            this.nbzZ,
+          ];
+          meshM3 = mat3Mul(Qn, R);
+        } else {
+          meshM3 = R;
+        }
+        meshM3Rows = [
+          meshM3[0],
+          meshM3[1],
+          meshM3[2],
+          meshM3[3],
+          meshM3[4],
+          meshM3[5],
+        ];
+      }
       if (meshUse) {
         /**
          * Mesh 档：顶点**直接用 mesh 的坐标 × 当前帧尺寸**（`mesh.scale` 是数据层旋钮）。
@@ -8826,9 +10007,21 @@ export class ParticleAnimator {
            */
           const lx0 = mp[vi * 2 + 0] * mk * sX2 + ox;
           const ly0 = mp[vi * 2 + 1] * mk * sY2 + oy;
+          const lz0 = mesh3D
+            ? this.rMeshZ![vi] * mk * p.sizeZ * sm
+            : 0;
           let px: number;
           let py: number;
-          if (meshVel) {
+          if (meshM3Rows) {
+            px =
+              meshM3Rows[0] * lx0 +
+              meshM3Rows[1] * ly0 +
+              meshM3Rows[2] * lz0;
+            py =
+              meshM3Rows[3] * lx0 +
+              meshM3Rows[4] * ly0 +
+              meshM3Rows[5] * lz0;
+          } else if (meshVel) {
             px = mv00 * lx0 + mv01 * ly0;
             py = mv10 * lx0 + mv11 * ly0;
           } else if (useNqLocal && p.tiltOn && p.tiltLocal) {
@@ -8882,6 +10075,10 @@ export class ParticleAnimator {
             m02s[n * 2 + 1] =
               (vv2 + m02DriftV) * this.mask02ScaleY + this.mask02OffY;
           }
+          if (da) {
+            da[n * 2 + 0] = uu * this.dissolveScaleX + this.dissolveOffX;
+            da[n * 2 + 1] = vv2 * this.dissolveScaleY + this.dissolveOffY;
+          }
           als[n] = al;
           scs[n * 4 + 0] = cr;
           scs[n * 4 + 1] = cg;
@@ -8906,7 +10103,10 @@ export class ParticleAnimator {
           const ly0 = sx * aXY + sy * aYY + oy;
           let px: number;
           let py: number;
-          if (useNqLocal && p.tiltOn && p.tiltLocal) {
+          if (quadM3) {
+            px = quadM3[0] * lx0 + quadM3[1] * ly0;
+            py = quadM3[3] * lx0 + quadM3[4] * ly0;
+          } else if (useNqLocal && p.tiltOn && p.tiltLocal) {
             // 节点本地 3D startRotation → nodeQuat 完整 3D 投影（见 mesh 分支注释）
             const lxR = lx0 * cs - ly0 * sn;
             const lyR = lx0 * sn + ly0 * cs;
@@ -8948,6 +10148,10 @@ export class ParticleAnimator {
               (uu + m02DriftU) * this.mask02ScaleX + this.mask02OffX;
             m02s[n * 2 + 1] =
               (vv2 + m02DriftV) * this.mask02ScaleY + this.mask02OffY;
+          }
+          if (da) {
+            da[n * 2 + 0] = uu * this.dissolveScaleX + this.dissolveOffX;
+            da[n * 2 + 1] = vv2 * this.dissolveScaleY + this.dissolveOffY;
           }
           als[n] = al;
           // ★ 写的是「startColor × colorBySpeed」的合成值（见上方 ColorBySpeed 段）
@@ -9004,7 +10208,9 @@ export class ParticleAnimator {
           d.headU,
           d.cmix,
           dl,
-          false
+          false,
+          shaderTime,
+          d.widthMix
         );
         if (trailSep) trailCount = trailEndD - trailRegionBase;
         else n = trailEndD;
@@ -9042,10 +10248,13 @@ export class ParticleAnimator {
             (trailRegionBase + trailCount) * 4
           );
         }
-        // Trail material ST + `_UV_t` drift (texture UV) and _mask_ST (mask UV):
+        // Trail material ST + `_UV_t` drift (texture UV), _mask_ST, optional
+        // `_mask02` and `_UV_t` use the global `_Time.y` clock (not systemTime).
         // appendTrailRibbon emitted raw base UVs when trailSep is on.
-        const driftU = this.trailDriftX * this.systemTime;
-        const driftV = this.trailDriftY * this.systemTime;
+        const driftU = this.trailDriftX * shaderTime;
+        const driftV = this.trailDriftY * shaderTime;
+        const trM02DriftU = this.trailMask02DriftX * shaderTime;
+        const trM02DriftV = this.trailMask02DriftY * shaderTime;
         for (let k = 0; k < trailCount; k++) {
           const i2 = (dst + k) * 2;
           const baseU = uvs[i2];
@@ -9055,6 +10264,23 @@ export class ParticleAnimator {
             (baseV + driftV) * this.trailTexScaleY + this.trailTexOffY;
           muvs[i2] = baseU * this.trailMaskScaleX + this.trailMaskOffX;
           muvs[i2 + 1] = baseV * this.trailMaskScaleY + this.trailMaskOffY;
+          if (m02s) {
+            if (this.trailMask02On) {
+              m02s[i2] =
+                (baseU + trM02DriftU) * this.trailMask02ScaleX +
+                this.trailMask02OffX;
+              m02s[i2 + 1] =
+                (baseV + trM02DriftV) * this.trailMask02ScaleY +
+                this.trailMask02OffY;
+            } else {
+              m02s[i2] = 0;
+              m02s[i2 + 1] = 0;
+            }
+          }
+          if (da) {
+            da[i2] = baseU * this.dissolveScaleX + this.dissolveOffX;
+            da[i2 + 1] = baseV * this.dissolveScaleY + this.dissolveOffY;
+          }
         }
       }
       const total = n + trailCount;
@@ -9121,6 +10347,11 @@ export class ParticleAnimator {
         this.rdAttr.updateRange.count = n * 4;
         this.rdAttr.needsUpdate = true;
       }
+      if (this.dissolveAttr) {
+        this.dissolveAttr.updateRange.offset = 0;
+        this.dissolveAttr.updateRange.count = n * 2;
+        this.dissolveAttr.needsUpdate = true;
+      }
     }
     this.geometry.setDrawRange(0, n);
     this.geometryDirty = false;
@@ -9140,8 +10371,9 @@ export class ParticleAnimator {
     const c = this.cfg;
     const driftX = Number.isFinite(c.uv.driftX) ? c.uv.driftX : 0;
     const driftY = Number.isFinite(c.uv.driftY) ? c.uv.driftY : 0;
-    let u = driftX * this.systemTime;
-    let v = driftY * this.systemTime;
+    const t = particleScene.globalTime;
+    let u = driftX * t;
+    let v = driftY * t;
     if (this.cdOn && this.particles.length > 0) {
       const p = this.particles[0];
       const pr = p.age / p.life;
@@ -9259,14 +10491,57 @@ export class ParticleAnimator {
    * 外部硬置 `visible=true` 反而会与那套逻辑打架。
    *
    * @param rePrewarm 是否重新跑 `prewarm()`（缺省 **true**，与开场行为一致）。
-   *   ⚠️ `prewarm` 是"模拟到稳态"的重活（最长 30 s 的定步长），只建议对本系统
-   *   本来就配了 `prewarm: true` 的组开；缺省 true 时构造里也会按 `cfg.prewarm` 判定。
+   *   ⚠️ `prewarm` 按 `lengthInSec` 定步长预演（上限 120 s / 7200 步，超限截断
+   *   并 warn），只建议对本系统本来就配了 `prewarm: true` 的组开；缺省 true 时
+   *   构造里也会按 `cfg.prewarm` 判定。
    */
+  /**
+   * **停止继续发射**（动作宿主在动画结束 / 取消 / 重置时调用）。
+   *
+   * 与 `clear()` 的区别：不清空已有粒子、不复位时钟 —— 已出生的粒子继续按
+   * 原寿命/模块淡出，仅禁止后续新的发射（含 loop 周期、rate/burst、
+   * rateOverDistance 与子发射器触发）。对顶层动作 prefab 的 `looping=true`
+   * 语义：动作播放期间正常循环，动作结束即停发；下次 `restart()` / `ensureStarted()`
+   * 会清除该停止标记。
+   */
+  public stopEmitting = (): void => {
+    this.stopEmittingRec(new Set());
+  };
+
+  /**
+   * 是否为**一次性动作特效**（`looping=false`；动作宿主据此决定结束时的清理方式）。
+   *
+   * 动作结束/取消/重置时，游戏会把动作特效 prefab 实例一并销毁：`looping=false`
+   * 的一次性系统（如 greet 里带 `startDelay=4s` 的延迟星芒）在动作结束时整体清空
+   * （`clear()`，含尚未到点的延迟发射与已出生粒子），否则延迟粒子会在动作结束后的
+   * idle/待机背景上凭空出现；`looping=true` 的循环特效仍走 `stopEmitting()`，
+   * 已出生粒子按原寿命自然淡出。
+   */
+  public isOneShotAction = (): boolean => !this.looping;
+
+  private stopEmittingRec(seen: Set<ParticleAnimator>): void {
+    if (seen.has(this)) {
+      return;
+    }
+    seen.add(this);
+    this.subEmitStopped = true;
+    this.hostEmitStopped = true;
+    for (const pool of this.subPools) {
+      for (const slot of pool.slots) {
+        if (slot.animator) {
+          slot.animator.stopEmittingRec(seen);
+        }
+      }
+    }
+  }
+
   public restart = (rePrewarm?: boolean): void => {
     /** P5-b：重播父系统时先把所有子实例清空（含 detached 轨迹），勿触发 death 事件 */
     this.clearSubEmitterInstances();
     // ★ 先"开跑"：`autoplay: false` 的组靠这一步开始工作（见 `started` 的注释）
     this.started = true;
+    this.subEmitStopped = false;
+    this.hostEmitStopped = false;
     this.particles.length = 0;
     this.detachedTrails.length = 0;
     this.systemTime = 0;
@@ -9310,6 +10585,9 @@ export class ParticleAnimator {
     if (!this.started) {
       this.startDelayVal = this.sampleStartDelay();
     }
+    // 宿主在上一段动作结束时可能调用过 stopEmitting()；再次起播/续播时恢复发射。
+    this.subEmitStopped = false;
+    this.hostEmitStopped = false;
     this.started = true;
   };
 
@@ -9326,6 +10604,8 @@ export class ParticleAnimator {
   public clear = (): void => {
     /** P5-b：清空父系统时连带清空所有子实例（不触发 death 回调） */
     this.clearSubEmitterInstances();
+    this.subEmitStopped = false;
+    this.hostEmitStopped = false;
     this.started = false;
     this.particles.length = 0;
     this.detachedTrails.length = 0;
