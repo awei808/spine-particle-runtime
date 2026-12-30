@@ -9807,6 +9807,18 @@ export class ParticleAnimator {
        */
       const meshUse =
         this.rMode === 4 && !!(this.rMeshPos && this.rMeshUv && this.rMeshIdx);
+      /**
+       * ★ Unity `ParticleSystemRenderer.flip` 官方口径：*"Flip a percentage of the
+       * particles, along each axis"* —— 翻的是**粒子几何**，不是 UV。对 Billboard
+       * quad（几何对称）翻 UV 在视觉上等价，故 quad 分支沿用既有 UV 镜像；但对
+       * 3D Mesh 粒子必须翻 mesh 顶点本身，且不能再叠 UV 镜像（否则两次翻转抵消）。
+       * Unity 2022.3 BakeMesh 反解矩阵证实：A_true = R_node·diag(sx, −sy, sz)，
+       * 即 flipY 作用在节点尺寸缩放之后、节点四元数旋转之前（LightCloud_S2
+       * `shuilang ` 的 flip=[0,1,0] + nodeQuat + 非等比缩放，缺此步会让水面波纹
+       * 斜穿海平线飘到天空）。
+       */
+      const meshFlipX = meshUse && flipU;
+      const meshFlipY = meshUse && flipV;
       const mesh3D = meshUse && !!this.rMeshZ;
       let quadM3: number[] | null = null;
       /**
@@ -10027,8 +10039,10 @@ export class ParticleAnimator {
            *   尺度"，与 quad 的"单位几何"不同，所以 `sX2` / `sY2` 要在**这里**乘，
            *   而不能像 quad 分支那样折进 `aXX/aYX`（那两个在 mesh 分支里根本不参与）。
            */
-          const lx0 = mp[vi * 2 + 0] * mk * sX2 + ox;
-          const ly0 = mp[vi * 2 + 1] * mk * sY2 + oy;
+          const lx0 =
+            (meshFlipX ? -mp[vi * 2 + 0] : mp[vi * 2 + 0]) * mk * sX2 + ox;
+          const ly0 =
+            (meshFlipY ? -mp[vi * 2 + 1] : mp[vi * 2 + 1]) * mk * sY2 + oy;
           const lz0 = mesh3D
             ? this.rMeshZ![vi] * mk * p.sizeZ * sm
             : 0;
@@ -10078,12 +10092,9 @@ export class ParticleAnimator {
           pos[n * 3 + 0] = cx + px;
           pos[n * 3 + 1] = cy + py;
           pos[n * 3 + 2] = 0;
-          const uu = flipU
-            ? this.rMeshUMin + this.rMeshUMax - mu[vi * 2 + 0]
-            : mu[vi * 2 + 0];
-          const vv2 = flipV
-            ? this.rMeshVMin + this.rMeshVMax - mu[vi * 2 + 1]
-            : mu[vi * 2 + 1];
+          // Mesh 的 flip 已翻几何顶点（UV 附着在顶点上随之镜像），此处不再翻 UV
+          const uu = mu[vi * 2 + 0];
+          const vv2 = mu[vi * 2 + 1];
           /** 材质槽 Tiling/Offset 在漂移之后施加（Unity `_Texture_ST` / `_mask_ST`） */
           const tu0 = uu + du;
           const tv0 = vv2 + dv;
